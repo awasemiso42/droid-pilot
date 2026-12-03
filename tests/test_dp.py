@@ -905,10 +905,10 @@ class RecordTest(unittest.TestCase):
                          "/data/local/tmp/dp-rec-com.example.notes-1700000100-12.mp4")
 
     def test_frame_times_cover_the_window_and_stay_inside_the_video(self):
-        self.assertEqual(record.frame_times(4.0, 5), [0.0, 0.988, 1.975, 2.963, 3.95])
+        self.assertEqual(record.frame_times(4.0, 5), [0.0, 1.0, 2.0, 3.0, 4.0])
         self.assertEqual(record.frame_times(4.0, 3, 1.0, 2.0), [1.0, 1.5, 2.0])
-        self.assertEqual(record.frame_times(4.0, 1), [1.975])
-        self.assertEqual(record.frame_times(2.0, 2, 1.0, 99), [1.0, 1.95])
+        self.assertEqual(record.frame_times(4.0, 1), [2.0])
+        self.assertEqual(record.frame_times(2.0, 2, 1.0, 99), [1.0, 2.0])
         self.assertEqual(len(record.frame_times(10.0, 500)), record.MAX_FRAMES)
 
     def test_frames_are_labelled_with_the_step_they_follow(self):
@@ -932,6 +932,9 @@ class RecordTest(unittest.TestCase):
             video = Path(tmp) / "video.mp4"
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x640:rate=10:duration=2",
                             "-pix_fmt", "yuv420p", str(video)], check=True, timeout=60)
+            _, ext = record.frames(video, 1)  # not one of dp's run folders: a folder named after the video
+            self.assertIn("video-frames", ext["sheet"])
+            video.with_name("record.json").write_text("{}")
             lines, fields = record.frames(video, 6, offsets=[(0.5, "step 2: tap 3")])
             self.assertEqual(len(fields["frames"]), 6)
             self.assertAlmostEqual(fields["duration"], 2.0, delta=0.2)
@@ -1086,6 +1089,27 @@ class RecordCliTest(unittest.TestCase):
             for bad in (["record", "start"], ["-s", "x", "tap", "3"]):
                 self.assertEqual(cli.c_record(ctx, self.args(for_=1.0, then=bad)).code, 1)
 
+    def test_old_toybox_date_and_a_start_cut_off_before_the_pid(self):
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
+            cli, ctx, fake = self.make(tmp)
+            orig = type(ctx.dev.adb).sh
+
+            def sh(s_, cmd, timeout=0, check=False):
+                out = orig(s_, cmd, timeout, check)
+                return out.replace("1700000100.9", "1700000100.N") if cmd.startswith("nohup") else out
+            type(ctx.dev.adb).sh = sh
+            self.assertEqual(cli.c_record(ctx, self.args("start")).code, 0)
+            self.assertEqual(ctx.dstate["record"]["start_t"], 1700000100.5)  # %N unsupported: the step time
+            ctx.dstate["record"]["pid"] = 0  # as if dp was interrupted before it read the pid
+
+            def sh2(s_, cmd, timeout=0, check=False):
+                return "4321\n" if cmd.startswith("pgrep -f 'screenrecor[d]") else orig(s_, cmd, timeout, check)
+            type(ctx.dev.adb).sh = sh2
+            ctx.state.save()
+            res = cli.c_record(ctx, self.args("stop"))
+            self.assertEqual(res.code, 0, res.render())
+            self.assertEqual(fake.killed, "-INT")  # found and finished properly, not pulled half-written
+
     def test_stop_leaves_another_screenrecord_alone(self):
         with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
             cli, ctx, fake = self.make(tmp)
@@ -1100,13 +1124,14 @@ class RecordCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
             cli, ctx, fake = self.make(tmp, alive_after_start=False)
             cli.c_record(ctx, self.args("start"))
-            self.assertTrue(any(isinstance(c, str) and c.startswith("pkill -INT -f /data/local/tmp/dp-rec-")
+            # the pattern does not match the shell running pkill (its line holds the literal "screenrecor[d]")
+            self.assertTrue(any(isinstance(c, str) and c.startswith("pkill -f 'screenrecor[d] .*/data/local/tmp/dp")
                                 for c in fake.calls))
             with open(ctx.state.dir / "record.lock", "w") as held:
                 fcntl.flock(held, fcntl.LOCK_EX)
                 with self.assertRaises(Fail):
                     cli.c_record(ctx, self.args("stop"))
-            self.assertTrue(ctx.state.frozen)
+            self.assertTrue(ctx.skip_final_save)
 
     def test_for_reports_a_failed_action_and_still_stops_on_ctrl_c(self):
         from unittest import mock

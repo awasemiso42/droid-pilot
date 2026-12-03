@@ -1270,7 +1270,7 @@ def _dev_lock(ctx, key, busy):
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            ctx.state.frozen = True  # do not write this process's stale copy over the other one's result
+            ctx.skip_final_save = True  # do not write this process's stale copy over the other one's result
             raise Fail(busy, ["終わるのを待って、その結果を見てください"])
         disk = State(ctx.app).data
         cur = disk.get("devices", {}).get(ctx.dev.serial, {}).get(key)
@@ -1283,6 +1283,7 @@ def _dev_lock(ctx, key, busy):
             yield
         finally:
             ctx.state.save()
+            ctx.skip_final_save = True  # main()'s final save would run after the lock is gone: skip it
     finally:
         f.close()  # closing the file releases the lock
 
@@ -1331,6 +1332,8 @@ RECORD_NESTED = {"tap", "long", "type", "key", "swipe", "scroll", "draw", "zoom"
 
 def _rec_alive(dev, cur) -> bool:
     """True only when the recorded pid is still our screenrecord: same boot, and writing our own file."""
+    if not cur.get("pid"):
+        return False
     out = dev.adb.sh(f"cat {BOOT_ID}; tr '\\0' ' ' < /proc/{int(cur['pid'])}/cmdline 2>/dev/null", timeout=10)
     boot, _, cmdline = out.partition("\n")
     return bool(cur.get("boot_id")) and boot.strip() == cur["boot_id"] and "screenrecord" in cmdline \
@@ -1368,17 +1371,21 @@ def _rec_start(ctx, a, label="record start", secs=None):
     ctx.dstate["record"] = cur
     ctx.state.save()
     out = dev.adb.sh(record.command(remote, secs, a.size, a.bitrate) + "; date +%s.%N", timeout=15)
-    nums = re.findall(r"^\s*(\d+(?:\.\d+)?)\s*$", out, re.M)
-    if len(nums) >= 2:
-        cur["pid"], cur["start_t"] = int(float(nums[0])), float(nums[1])
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if lines and lines[0].isdigit():
+        cur["pid"] = int(lines[0])
+        try:  # Android 7-8 toybox prints no fraction for %N; then the step time is the best guess
+            cur["start_t"] = float(lines[1]) if len(lines) > 1 else dev_t
+        except ValueError:
+            cur["start_t"] = dev_t
         ctx.state.save()
         time.sleep(0.8)
-    if len(nums) < 2 or not _rec_alive(dev, cur):
-        log = dev.adb.sh(f"pkill -INT -f {remote} 2>/dev/null; cat {remote}.log 2>/dev/null; rm -f {remote} {remote}.log",
-                         timeout=10)
+    if not cur["pid"] or not _rec_alive(dev, cur):
+        log = dev.adb.sh(f"pkill -f {record.find_pattern(remote)} 2>/dev/null; sleep 0.5; cat {remote}.log 2>/dev/null; "
+                         f"rm -f {remote} {remote}.log", timeout=10)
         ctx.dstate.pop("record", None)
         hint = ["大きな画面で失敗するときは --size 1280x800 のように小さくしてみてください"]
-        why = [l.strip() for l in (log + ("" if len(nums) >= 2 else out)).splitlines() if l.strip()][:3]
+        why = [l.strip() for l in (log + ("" if cur["pid"] else out)).splitlines() if l.strip()][:3]
         res = ng(f"{label}: screenrecord を始められません", why + hint)
         ctx.journal(n, cmd, res, dev_t)
         return res
@@ -1394,8 +1401,12 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
         return ng(f"{label}: 録画していません", ["dp record start から始めてください",
                                                "直前に別の dp record stop が取り出していれば dp record frames で見られます"])
     n, dev_t = ctx.step(label)
-    pid, remote = int(cur["pid"]), cur["remote"]
-    ended_early = not _rec_alive(dev, cur)
+    remote = cur["remote"]
+    if not cur.get("pid"):  # the start was cut off before it saw the pid: look for our screenrecord
+        found = dev.adb.sh(f"pgrep -f {record.find_pattern(remote)} 2>/dev/null", timeout=10).split()
+        cur["pid"] = int(found[0]) if found and found[0].isdigit() else 0
+    pid = int(cur["pid"])
+    ended_early = not pid or not _rec_alive(dev, cur)
     if not ended_early:
         dev.adb.sh(f"kill -INT {pid} 2>/dev/null", timeout=10)  # SIGINT lets screenrecord finish the mp4
         deadline = time.monotonic() + RECORD_WAIT
@@ -1503,12 +1514,18 @@ def _rec_for(ctx, a):
             left = max(left, RECORD_AFTER)  # a slow action (tap reads the screen first) still gets its aftermath
         if left > 0:
             time.sleep(left)
-    finally:
-        extra = [f"操作: {r.first_line()}", *[f"  {l}" for l in r.lines[:6]]] if r else []
-        res = _rec_stop(ctx, a, "record stop", extra)
-    if r is not None and not r.ok and res.ok:
-        # the action failed: say so first, with the recording still there to look at
-        res = Result(f"record --for: 操作が {r.first_line().split()[0]} でした（録画は取り出しました）", res.lines,
+    except BaseException:
+        try:  # stop the recording, but report what interrupted the action
+            _rec_stop(ctx, a, "record stop")
+        except Fail:
+            pass
+        raise
+    extra = [f"操作: {r.first_line()}", *[f"  {l}" for l in r.lines[:6]]] if r else []
+    res = _rec_stop(ctx, a, "record stop", extra)
+    if r is not None and not r.ok:
+        # the action failed: its status and rule come first, with what happened to the recording below
+        note = "録画は取り出しました" if res.ok else f"録画: {res.first_line()}"
+        res = Result(f"record --for: 操作が {r.first_line().split()[0]} でした（{note}）", res.lines,
                      r.code, rule=r.rule, data=res.data)
     return res
 
@@ -1804,7 +1821,8 @@ def main(argv=None):
         try:
             res = args.func(ctx, args)
         finally:
-            ctx.state.save()
+            if not getattr(ctx, "skip_final_save", False):  # trace / record saved under their lock already
+                ctx.state.save()
     except Fail as e:
         res = e.result()
     except KeyboardInterrupt:

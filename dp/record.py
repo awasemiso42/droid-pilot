@@ -6,6 +6,7 @@ The device side (start / stop / pull) lives in cli.py.
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -45,9 +46,17 @@ def command(remote: str, secs: int, size: str = None, bitrate_mbps: float = None
         if not re.fullmatch(r"\d{2,5}x\d{2,5}", size):
             raise Fail(f"--size は 幅x高さ で（例 1280x800）: {size}")
         opts.append(f"--size {size}")
-    if bitrate_mbps:
+    if bitrate_mbps is not None:
+        if not 0.1 <= bitrate_mbps <= 200:
+            raise Fail(f"--bitrate は 0.1〜200（Mbps）で: {bitrate_mbps}")
         opts.append(f"--bit-rate {int(bitrate_mbps * 1_000_000)}")
     return f"nohup screenrecord {' '.join(opts)} {remote} </dev/null >{remote}.log 2>&1 & echo $!"
+
+
+def find_pattern(remote: str) -> str:
+    """A pkill/pgrep -f pattern for our screenrecord that does not match the shell running pkill itself
+    (its command line holds the literal `screenrecor[d]`, which the pattern does not match)."""
+    return f"'screenrecor[d] .*{re.escape(remote)}'"
 
 
 def clamp_secs(secs) -> int:
@@ -63,8 +72,11 @@ def tools():
 
 
 def duration(ffprobe: str, video: Path) -> float:
-    p = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
-                       capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
+    try:
+        p = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
+                           capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"ffprobe が {FFMPEG_TIMEOUT} 秒で終わりませんでした")
     try:
         return float(p.stdout.strip())
     except ValueError:
@@ -73,12 +85,9 @@ def duration(ffprobe: str, video: Path) -> float:
 
 
 def frame_times(dur: float, count: int, start: float = None, end: float = None) -> list:
-    """Evenly spaced times in [start, end] (seconds into the video), both ends included.
-
-    The very end is pulled in a little: seeking to the exact duration decodes nothing.
-    """
+    """Evenly spaced times in [start, end] (seconds into the video), both ends included."""
     count = max(1, min(MAX_FRAMES, int(count)))
-    last = max(0.0, dur - 0.05)
+    last = max(0.0, dur)
     a = 0.0 if start is None else min(max(0.0, start), last)
     b = last if end is None else min(max(a, end), last)
     if count == 1:
@@ -116,8 +125,9 @@ def extract(ffmpeg: str, video: Path, times, out_dir: Path) -> list:
     screenshots use. Returns [(time, path)], failed ones left out.
 
     A plain `-ss t` gives the first frame at or after t. screenrecord writes a frame only when the screen
-    changes, so that can be a later state. Instead decode a short window up to t and keep its last frame;
-    when the screen did not change in that window, decode from the start.
+    changes, so that can be a later state. Instead decode a short window before t, keep only frames whose
+    own timestamp is <= t, and write the last one; when the screen did not change in that window, decode
+    from the start.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -126,8 +136,10 @@ def extract(ffmpeg: str, video: Path, times, out_dir: Path) -> list:
         for start in [max(0.0, t - LOOKBACK)] + ([0.0] if t > LOOKBACK else []):
             if path.exists():
                 break
-            _ffmpeg([ffmpeg, "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(video),
-                     "-t", f"{t - start + 0.001:.3f}", "-update", "1", str(path)])
+            # -copyts keeps the video's own times, so select picks by real timestamps; -t only bounds the reading
+            _ffmpeg([ffmpeg, "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{t - start + 0.2:.3f}", "-copyts",
+                     "-i", str(video), "-vf", f"select='lte(t\\,{t:.3f})'", "-fps_mode", "passthrough",
+                     "-update", "1", str(path)])
         if not path.exists():
             continue
         try:
@@ -177,19 +189,27 @@ def frames(video: Path, count=DEFAULT_FRAMES, start=None, end=None, offsets=(), 
     ffmpeg, ffprobe = found
     dur = duration(ffprobe, video)
     times = frame_times(dur, count, start, end)
-    # dp's own recordings are video.mp4 in a run folder; any other mp4 gets folders named after it
-    base = "frames" if video.name == "video.mp4" else f"{video.stem}-frames"
-    out_dir = video.parent / f"{base}{tag}"
-    if out_dir.exists():
+    # dp's own recordings are video.mp4 with record.json in a run folder; any other mp4 gets folders named after it
+    ours = video.name == "video.mp4" and video.with_name("record.json").exists()
+    out_dir = video.parent / f"{'frames' if ours else video.stem + '-frames'}{tag}"
+    stage = Path(tempfile.mkdtemp(prefix=".frames-", dir=video.parent))
+    try:
+        got = extract(ffmpeg, video, times, stage)
+        if not got:
+            raise Fail("コマを切り出せません（ffmpeg が失敗しました）", [str(video)])
+        sheet([p for _, p in got], [label_for(t, offsets) for t, _ in got], stage / "sheet.png")
+        # only now replace the earlier frames of the same folder (only files with dp's own names)
+        out_dir.mkdir(exist_ok=True)
         for old in out_dir.iterdir():
-            if OURS.fullmatch(old.name):  # only what an earlier run of this wrote
+            if OURS.fullmatch(old.name):
                 old.unlink()
-    got = extract(ffmpeg, video, times, out_dir)
-    if not got:
-        raise Fail("コマを切り出せません（ffmpeg が失敗しました）", [str(video)])
+        for f in stage.iterdir():
+            f.replace(out_dir / f.name)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    got = [(t, out_dir / p.name) for t, p in got]
+    sheet_path = out_dir / "sheet.png"
     paths = [p for _, p in got]
-    labels = [label_for(t, offsets) for t, _ in got]
-    sheet_path = sheet(paths, labels, out_dir / "sheet.png")
     span = f"{times[0]:.2f}〜{times[-1]:.2f} 秒" if len(times) > 1 else f"{times[0]:.2f} 秒"
     lines = [f"動画 {dur:.1f} 秒。コマ {len(paths)} 枚（{span}）", f"コマ割り: {rel(sheet_path)}",
              f"コマ: {rel(out_dir)}/"]
