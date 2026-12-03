@@ -956,7 +956,7 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             video = Path(tmp) / "clip.mp4"  # 10 fps, frame number drawn as its colour
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                            "color=c=black:s=64x64:r=10:d=3,geq=r='N*8':g=0:b=0", "-pix_fmt", "yuv420p",
+                            "color=c=black:s=64x64:r=10:d=3,geq=r='mod(N,2)*200+N':g=0:b=0", "-pix_fmt", "yuv420p",
                             "-output_ts_offset", "2", str(video)], check=True, timeout=60)
             t0, dur = record.probe(record.tools()[1], video)
             self.assertAlmostEqual(t0, 2.0, delta=0.05)
@@ -964,7 +964,7 @@ class RecordTest(unittest.TestCase):
             with Image.open(f["frames"][0]) as a, Image.open(f["frames"][1]) as b:
                 ra, rb = a.convert("RGB").getpixel((32, 32))[0], b.convert("RGB").getpixel((32, 32))[0]
             self.assertLess(ra, 16)  # the first frame at 0 s
-            self.assertAlmostEqual(rb, 29 * 8, delta=12)  # exactly frame 29 at 2.9 s, not 28
+            self.assertGreater(rb, 150)  # odd frame 29 (229) at 2.9 s, not even frame 28 (28)
             (Path(tmp) / "b.mp4").write_bytes(video.read_bytes())
             mine = Path(tmp) / "b-frames"
             mine.mkdir()
@@ -1164,6 +1164,18 @@ class RecordCliTest(unittest.TestCase):
             cli.c_record(ctx, self.args("start"))
             res = cli.c_record(ctx, self.args("stop"))
             self.assertIn("端末からファイルを消せませんでした: /data/local/tmp/x.mp4", res.lines)
+
+    def test_a_failed_cleanup_keeps_the_entry_for_another_stop(self):
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
+            cli, ctx, fake = self.make(tmp, alive_after_start=False)
+            orig = type(ctx.dev.adb).sh
+
+            def sh(s_, cmd, timeout=0, check=False):
+                out = orig(s_, cmd, timeout, check)
+                return out + "LEFT /data/local/tmp/x.mp4\n" if cmd.startswith("pkill") else out
+            type(ctx.dev.adb).sh = sh
+            self.assertEqual(cli.c_record(ctx, self.args("start")).code, 1)
+            self.assertIn("record", ctx.dstate)
 
     def test_frames_reads_only_and_never_saves_the_state(self):
         from unittest import mock

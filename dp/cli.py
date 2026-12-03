@@ -1372,10 +1372,12 @@ def _rec_start(ctx, a, label="record start", secs=None):
     ctx.state.save()
     def give_up():
         log = dev.adb.sh(f"pkill -f {record.find_pattern(remote)} 2>/dev/null; sleep 0.5; cat {remote}.log 2>/dev/null; "
-                         f"rm -f {remote} {remote}.log", timeout=10)
-        ctx.dstate.pop("record", None)
+                         f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null | sed 's/^/LEFT /'",
+                         timeout=10)
+        if "LEFT " not in log:  # keep the entry while files remain, so dp record stop can clean up again
+            ctx.dstate.pop("record", None)
         ctx.state.save()
-        return log
+        return "\n".join(l for l in log.splitlines() if not l.startswith("LEFT "))
 
     try:
         out = dev.adb.sh(record.command(remote, secs, a.size, a.bitrate) + "; date +%s.%N", timeout=15)
@@ -1431,8 +1433,11 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
                 return res
             time.sleep(0.5)
     if dev.adb.sh(f"[ -s {remote} ] && echo yes || echo no", timeout=10).strip() != "yes":
-        log = dev.adb.sh(f"cat {remote}.log 2>/dev/null; rm -f {remote} {remote}.log", timeout=10)
-        ctx.dstate.pop("record", None)
+        log = dev.adb.sh(f"cat {remote}.log 2>/dev/null; rm -f {remote} {remote}.log; "
+                         f"ls {remote} {remote}.log 2>/dev/null | sed 's/^/LEFT /'", timeout=10)
+        if "LEFT " not in log:  # keep the entry while files remain, so another stop can clean up again
+            ctx.dstate.pop("record", None)
+        log = "\n".join(l for l in log.splitlines() if not l.startswith("LEFT "))
         res = ng(f"{label}: 録画のファイルが端末にありません", [l.strip() for l in log.splitlines() if l.strip()][:3]
                  + ["dp record start からやり直してください"])
         ctx.journal(n, label, res, dev_t)
@@ -1551,6 +1556,8 @@ def _rec_for(ctx, a):
 
 def c_record(ctx, a):
     """Screen recording: start / stop on the device, the mp4 pulled into .dp/, and frames cut out on the PC."""
+    if a.what == "frames":
+        ctx.skip_final_save = True  # reads only; its state copy may be older than a recording started meanwhile
     _rec_check_numbers(a)
     if a.then is not None and a.for_ is None:
         return ng("record: -- のあとの操作には --for 秒 が要ります（例 dp record --for 5 -- tap 3）")
