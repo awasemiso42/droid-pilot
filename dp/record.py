@@ -122,11 +122,31 @@ def label_for(t: float, offsets) -> str:
     return f"{t:.2f}s" + (f"  after {before[-1].split(':')[0]}" if before else "")
 
 
-def _ffmpeg(args):
+def _ffmpeg(args, out: Path) -> str:
+    """Runs ffmpeg; on a timeout or error the half-done output is removed. Returns stderr (for the report)."""
     try:
-        subprocess.run(args, capture_output=True, timeout=FFMPEG_TIMEOUT)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
     except subprocess.TimeoutExpired:
-        pass
+        out.unlink(missing_ok=True)
+        return f"ffmpeg が {FFMPEG_TIMEOUT} 秒で終わりませんでした"
+    if p.returncode != 0:
+        out.unlink(missing_ok=True)
+    return p.stderr.strip()
+
+
+_SYNC = {}
+errors = []  # the last ffmpeg messages of extract(), shown when no frame came out
+
+
+def passthrough_opt(ffmpeg: str) -> list:
+    """-fps_mode passthrough (ffmpeg 5.1+) or the older -vsync passthrough: every selected frame kept as is."""
+    if ffmpeg not in _SYNC:
+        try:
+            h = subprocess.run([ffmpeg, "-hide_banner", "-h", "long"], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            h = ""
+        _SYNC[ffmpeg] = ["-fps_mode", "passthrough"] if "-fps_mode" in h else ["-vsync", "passthrough"]
+    return _SYNC[ffmpeg]
 
 
 def extract(ffmpeg: str, video: Path, times, out_dir: Path, t0: float = 0.0) -> list:
@@ -140,15 +160,18 @@ def extract(ffmpeg: str, video: Path, times, out_dir: Path, t0: float = 0.0) -> 
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
+    errors.clear()
     for i, t in enumerate(times, 1):
         path = out_dir / f"{i:02d}_{t:06.2f}s.png"
         for start in [max(0.0, t - LOOKBACK)] + ([0.0] if t > LOOKBACK else []):
             if path.exists():
                 break
             # -copyts keeps the video's own times, so select picks by real timestamps; -t only bounds the reading
-            _ffmpeg([ffmpeg, "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{t - start + 0.2:.3f}", "-copyts",
-                     "-i", str(video), "-vf", f"select='lte(t\\,{t0 + t + 1e-6:.6f})'", "-fps_mode", "passthrough",
-                     "-update", "1", str(path)])
+            err = _ffmpeg([ffmpeg, "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{t - start + 0.2:.3f}", "-copyts",
+                           "-i", str(video), "-vf", f"select='lte(t\\,{t0 + t + 1e-6:.6f})'", *passthrough_opt(ffmpeg),
+                           "-update", "1", str(path)], path)
+            if err:
+                errors.append(err.splitlines()[-1])
         if not path.exists():
             continue
         try:
@@ -210,7 +233,7 @@ def frames(video: Path, count=DEFAULT_FRAMES, start=None, end=None, offsets=(), 
     try:
         got = extract(ffmpeg, video, times, stage, t0)
         if not got:
-            raise Fail("コマを切り出せません（ffmpeg が失敗しました）", [str(video)])
+            raise Fail("コマを切り出せません（ffmpeg が失敗しました）", [str(video), *errors[-2:]])
         sheet([p for _, p in got], [label_for(t, offsets) for t, _ in got], stage / "sheet.png")
         # only now replace the earlier frames of the same folder (only files with dp's own names)
         for old in out_dir.iterdir():

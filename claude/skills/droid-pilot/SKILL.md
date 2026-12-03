@@ -131,7 +131,7 @@ dp record stop                        # … stop, pull the mp4, cut frames
 dp record frames --from 0.8 --to 1.4 --frames 8   # look closer at part of the newest recording (needs no device)
 ```
 
-- `stop` (and `--for`) pull the video to `.dp/runs/*-record/video.mp4`, remove it from the device, and print the time of each dp step inside the video (`1.42s  step 12: tap 5`).
+- `stop` (and `--for`) pull the video to `.dp/runs/*-record-*/video.mp4`, remove it from the device, and print the time of each dp step inside the video (`1.42s  step 12: tap 5`).
 - With ffmpeg on the PC it also cuts `--frames` (default 8) evenly spaced frames into `frames/` and puts them on one picture, `frames/sheet.png`, each labelled with its time and the step it follows. Read the sheet with the Read tool first: one image shows the whole motion. Then narrow with `dp record frames --from --to` around the step that matters (each window gets its own folder). Without ffmpeg only the mp4 is kept, and dp says so.
 - Times are from the start of the video and approximate (the step times come from the device clock, the video from the encoder). Each frame is what was on screen at its time. Animations run at normal speed on real devices; emulators set up by dp have animations off, so record on a real device or turn them on.
 - Needs API 24+. `--max` (at most 180 s, screenrecord's own limit) stops the recording by itself if `stop` is forgotten. If the screen recorder fails on a large tablet screen, try `--size 1280x800`.

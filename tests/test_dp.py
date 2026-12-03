@@ -1123,7 +1123,7 @@ class RecordCliTest(unittest.TestCase):
                 return out.replace("1700000100.9", "1700000100.N") if cmd.startswith("nohup") else out
             type(ctx.dev.adb).sh = sh
             self.assertEqual(cli.c_record(ctx, self.args("start")).code, 0)
-            self.assertEqual(ctx.dstate["record"]["start_t"], 1700000100.5)  # %N unsupported: the step time
+            self.assertEqual(ctx.dstate["record"]["start_t"], 1700000100.0)  # %N unsupported: whole seconds
             ctx.dstate["record"]["pid"] = 0  # as if dp was interrupted before it read the pid
 
             def sh2(s_, cmd, timeout=0, check=False):
@@ -1163,7 +1163,13 @@ class RecordCliTest(unittest.TestCase):
             ctx.dstate.pop("record", None)
             cli.c_record(ctx, self.args("start"))
             res = cli.c_record(ctx, self.args("stop"))
-            self.assertIn("端末からファイルを消せませんでした: /data/local/tmp/x.mp4", res.lines)
+            self.assertIn("端末からファイルを消せませんでした: /data/local/tmp/x.mp4（dp record stop でもう一度消します）",
+                          res.lines)
+            self.assertTrue(ctx.dstate["record"]["pulled"])  # kept, so another stop can remove them
+            type(ctx.dev.adb).sh = orig
+            again = cli.c_record(ctx, self.args("stop"))
+            self.assertIn("残っていたファイルを消しました", again.head)
+            self.assertNotIn("record", ctx.dstate)
 
     def test_a_failed_cleanup_keeps_the_entry_for_another_stop(self):
         with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
@@ -1185,6 +1191,22 @@ class RecordCliTest(unittest.TestCase):
                 with self.assertRaises(Fail):  # no recording yet
                     cli.c_record(ctx, self.args("frames"))
             self.assertTrue(ctx.skip_final_save)
+
+    def test_step_times_on_old_toybox_date(self):
+        import types
+        from dp import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            _, ctx, _ = self.make(tmp)
+            ctx._dev = types.SimpleNamespace(serial="x", adb=types.SimpleNamespace(sh=lambda *a, **k: "1700000100.N\n"))
+            self.assertEqual(cli.Ctx.step(ctx, "tap 3")[1], 1700000100.0)
+
+    def test_older_ffmpeg_gets_vsync(self):
+        from unittest import mock
+        record._SYNC.clear()
+        with mock.patch.object(record.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "-vsync  video sync method", "")):
+            self.assertEqual(record.passthrough_opt("/old/ffmpeg"), ["-vsync", "passthrough"])
+        record._SYNC.clear()
 
     def test_stop_leaves_another_screenrecord_alone(self):
         with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():

@@ -58,10 +58,9 @@ class Ctx:
         n = self.state.next_step()
         msg = f"step {n}: {desc}"[:200]
         out = self.dev.adb.sh(f"log -t DP {shlex.quote(msg)}; date +%s.%N", timeout=10).strip()
-        try:
-            dev_t = float(out.splitlines()[-1])
-        except (ValueError, IndexError):
-            dev_t = None
+        # Android 7-8 toybox prints "%N" as a literal, so take whatever number the line starts with
+        m = re.match(r"\d+(?:\.\d+)?", out.splitlines()[-1].strip()) if out else None
+        dev_t = float(m.group()) if m else None
         return n, dev_t
 
     def journal(self, n, cmd, res: Result, dev_t=None, **extra):
@@ -1384,10 +1383,8 @@ def _rec_start(ctx, a, label="record start", secs=None):
         lines = [l.strip() for l in out.splitlines() if l.strip()]
         if lines and lines[0].isdigit():
             cur["pid"] = int(lines[0])
-            try:  # Android 7-8 toybox prints no fraction for %N
-                cur["start_t"] = float(lines[1])
-            except (ValueError, IndexError):
-                cur["start_t"] = dev_t if dev_t is not None else dev.epoch()
+            m = re.match(r"\d+(?:\.\d+)?", lines[1]) if len(lines) > 1 else None  # Android 7-8: no fraction
+            cur["start_t"] = float(m.group()) if m else (dev_t if dev_t is not None else dev.epoch())
             ctx.state.save()
             time.sleep(0.8)
         alive = bool(cur["pid"]) and _rec_alive(dev, cur)
@@ -1420,9 +1417,20 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
     if not cur.get("pid"):  # the start was cut off before it saw the pid: look for our screenrecord
         found = dev.adb.sh(f"pgrep -f {record.find_pattern(remote)} 2>/dev/null", timeout=10).split()
         cur["pid"] = int(found[0]) if found and found[0].isdigit() else 0
+    if cur.get("pulled"):  # an earlier stop saved the video but could not remove the device files
+        left = dev.adb.sh(f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null", timeout=15).strip()
+        if left:
+            res = ng(f"{label}: 端末からファイルを消せません: {left.replace(chr(10), ' ')}", [f"動画: {cur['pulled']}"])
+        else:
+            ctx.dstate.pop("record", None)
+            res = ok(f"{label}: 端末に残っていたファイルを消しました", [f"動画: {cur['pulled']}"])
+        ctx.journal(n, label, res, dev_t)
+        return res
     pid = int(cur["pid"])
-    ended_early = not pid or not _rec_alive(dev, cur)
-    if not ended_early:
+    ended_early = not cur.get("signalled") and (not pid or not _rec_alive(dev, cur))
+    if not ended_early and _rec_alive(dev, cur):
+        cur["signalled"] = True
+        ctx.state.save()
         dev.adb.sh(f"kill -INT {pid} 2>/dev/null", timeout=10)  # SIGINT lets screenrecord finish the mp4
         deadline = time.monotonic() + RECORD_WAIT
         while _rec_alive(dev, cur):
@@ -1437,12 +1445,14 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
                          f"ls {remote} {remote}.log 2>/dev/null | sed 's/^/LEFT /'", timeout=10)
         if "LEFT " not in log:  # keep the entry while files remain, so another stop can clean up again
             ctx.dstate.pop("record", None)
+        kept = "LEFT " in log
         log = "\n".join(l for l in log.splitlines() if not l.startswith("LEFT "))
         res = ng(f"{label}: 録画のファイルが端末にありません", [l.strip() for l in log.splitlines() if l.strip()][:3]
-                 + ["dp record start からやり直してください"])
+                 + ["端末のファイルを消せませんでした。dp record stop でもう一度片付けます" if kept
+                    else "dp record start からやり直してください"])
         ctx.journal(n, label, res, dev_t)
         return res
-    run = ctx.state.run_dir("record")
+    run = ctx.state.run_dir(f"record-{n}")  # the step number keeps two stops in one second apart
     part, video = run / "video.mp4.part", run / "video.mp4"
     p = dev.adb.run("pull", remote, str(part), timeout=180)
     if p.returncode != 0 or not part.exists():
@@ -1451,15 +1461,18 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
         res = ng(f"{label}: 動画を取り出せません（もう一度 dp record stop できます）", err)
         ctx.journal(n, label, res, dev_t)
         return res
-    part.replace(video)  # only a complete pull is ever called video.mp4
-    left = dev.adb.sh(f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null", timeout=15).strip()
-    ctx.dstate.pop("record", None)
     steps = _trace_steps(ctx, cur, n, dev_t, label)
     meta = {"package": _rec_package(ctx), "start_t": cur["start_t"], "steps": steps}
     video.with_name("record.json").write_text(json.dumps(meta, ensure_ascii=False))
+    part.replace(video)  # only a complete pull is ever called video.mp4
+    cur["pulled"] = rel(video)
+    ctx.state.save()
+    left = dev.adb.sh(f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null", timeout=15).strip()
+    if not left:
+        ctx.dstate.pop("record", None)
     lines = list(extra)
     if left:
-        lines.append(f"端末からファイルを消せませんでした: {left.replace(chr(10), ' ')}")
+        lines.append(f"端末からファイルを消せませんでした: {left.replace(chr(10), ' ')}（dp record stop でもう一度消します）")
     if ended_early:
         lines.append(f"--max {cur.get('max', '?')} 秒で自動で止まっていました。そのあとの操作は入っていません")
     lines.append("動画は最後に画面が変わったところで終わります（止めた時刻より短いことがあります）")
@@ -1483,7 +1496,7 @@ def _rec_frames(ctx, a):
     if a.file:
         video = Path(a.file).expanduser()
     else:
-        runs = sorted((ctx.state.dir / "runs").glob("*-record/video.mp4"))
+        runs = sorted((ctx.state.dir / "runs").glob("*-record*/video.mp4"))
         if not runs:
             raise Fail("録画がありません", ["dp record start → 操作 → dp record stop で録ってください"])
         video = runs[-1]
