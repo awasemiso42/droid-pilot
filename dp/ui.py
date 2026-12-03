@@ -371,6 +371,12 @@ class Screen:
     activity: str
     hash: str
     took: float
+    area: tuple = None  # (w, h) the tree covers: the app's own area (a split-screen pane, or a focused popup)
+
+    @property
+    def app_area(self):
+        """Where gestures without a target go: the area the tree covers, else the whole screen."""
+        return self.area or (self.width, self.height)
 
     @property
     def scale(self):
@@ -421,12 +427,13 @@ def capture(dev) -> Screen:
     except Fail:
         natural = None
     w, h = display_size(natural, rotation, roots)
-    elems = compact(roots, w, h)
+    area = screen_size(roots)
+    elems = compact(roots, *area)  # "large enough to list" is judged against the app's own area
     pkg, act = dev.foreground()
     if not pkg and roots:
         pkg = roots[0].pkg
     act_short = act.rsplit(".", 1)[-1] if act else ""
-    return Screen(roots, elems, w, h, rotation, pkg, act_short, fingerprint(elems), time.time() - t0)
+    return Screen(roots, elems, w, h, rotation, pkg, act_short, fingerprint(elems), time.time() - t0, area)
 
 
 # --- targets ----------------------------------------------------------------

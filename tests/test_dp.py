@@ -1334,6 +1334,28 @@ class PopupCoordsTest(unittest.TestCase):
         button = [e for e in sc.elems if e.label == "太字"][0]
         self.assertEqual(button.center, (320, 1570))  # elements keep their screen pixels
 
+    def test_a_split_screen_pane_keeps_its_own_area_for_gestures_and_listing(self):
+        import types
+        from dp import cli
+        from dp.device import Device
+        pane = self.NODE.format(text="", cls="android.widget.FrameLayout", click="false",
+                                b="[0,0][1200,1600]", end=">")
+        canvas = self.NODE.format(text="", cls="android.view.View", click="false", b="[100,100][500,600]", end=" />")
+        xml = (f"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">"
+               f"{pane}{canvas}</node></hierarchy>").encode()
+        d = Device.__new__(Device)
+        d.serial = "x"
+        d.adb = types.SimpleNamespace(exec_out=lambda cmd, timeout=0: xml,
+                                      sh=lambda cmd, timeout=0, check=False: "Physical size: 2400x1600\n")
+        d.foreground = lambda: ("com.example.notes", "com.example.notes/.MainActivity")
+        sc = ui.capture(d)
+        self.assertEqual((sc.width, sc.height, sc.app_area), (2400, 1600, (1200, 1600)))
+        self.assertEqual([e.kind for e in sc.elems], ["canvas"])  # 400x500 is large enough within the pane
+        ctx = types.SimpleNamespace(in_flow=False, dstate={})
+        self.assertEqual(cli._region(ctx, sc, None)[1], (0, 0, 1200, 1600))  # swipe / scroll stay in the pane
+        _, x, y, _, _ = cli._resolve(ctx, sc, "@512,320")  # shot space is still the whole display
+        self.assertEqual((x, y), (1200, 750))
+
     def test_rotation_an_override_and_a_missing_wm_size(self):
         sc = ui.capture(self.dev(rot=1))
         self.assertEqual((sc.width, sc.height), (2880, 1800))

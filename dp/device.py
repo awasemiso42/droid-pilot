@@ -51,15 +51,13 @@ class Device:
 
     # --- screen state ---------------------------------------------------
     def natural_size(self):
-        """The display size in its natural orientation (wm size; an override wins). Read once per run."""
-        if getattr(self, "_natural", None):
-            return self._natural
+        """The display size in its natural orientation (wm size; an override wins). Read every time: a fold
+        or `wm size` can change it between the steps of a flow."""
         out = self.adb.sh("wm size", timeout=10)
         m = re.search(r"Override size: (\d+)x(\d+)", out) or re.search(r"Physical size: (\d+)x(\d+)", out)
         if not m:
             raise Fail("画面の大きさが取れません", [out.strip()])
-        self._natural = int(m.group(1)), int(m.group(2))
-        return self._natural
+        return int(m.group(1)), int(m.group(2))
 
     def foreground(self):
         """(package, activity or window name) of what has focus now."""
