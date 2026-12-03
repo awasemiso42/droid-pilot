@@ -952,6 +952,28 @@ class RecordTest(unittest.TestCase):
             self.assertEqual(len(list((Path(tmp) / "frames").glob("*.png"))), 8)  # 6 frames + sheet + notes.png
 
     @unittest.skipUnless(record.tools(), "ffmpeg がない")
+    def test_frame_on_a_boundary_a_late_start_and_a_folder_dp_did_not_make(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "clip.mp4"  # 10 fps, frame number drawn as its colour
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=c=black:s=64x64:r=10:d=3,geq=r='N*8':g=0:b=0", "-pix_fmt", "yuv420p",
+                            "-output_ts_offset", "2", str(video)], check=True, timeout=60)
+            t0, dur = record.probe(record.tools()[1], video)
+            self.assertAlmostEqual(t0, 2.0, delta=0.05)
+            _, f = record.frames(video, 2, 0.0, 2.9)
+            with Image.open(f["frames"][0]) as a, Image.open(f["frames"][1]) as b:
+                ra, rb = a.convert("RGB").getpixel((32, 32))[0], b.convert("RGB").getpixel((32, 32))[0]
+            self.assertLess(ra, 16)  # the first frame at 0 s
+            self.assertAlmostEqual(rb, 29 * 8, delta=12)  # exactly frame 29 at 2.9 s, not 28
+            (Path(tmp) / "b.mp4").write_bytes(video.read_bytes())
+            mine = Path(tmp) / "b-frames"
+            mine.mkdir()
+            (mine / "01_012.00s.png").write_bytes(b"x")
+            with self.assertRaises(Fail):
+                record.frames(Path(tmp) / "b.mp4", 2)
+            self.assertTrue((mine / "01_012.00s.png").exists())
+
+    @unittest.skipUnless(record.tools(), "ffmpeg がない")
     def test_a_frame_shows_the_screen_at_its_time_not_the_next_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             red, blue, video = Path(tmp) / "r.png", Path(tmp) / "b.png", Path(tmp) / "vfr.mp4"
@@ -1044,7 +1066,9 @@ class RecordCliTest(unittest.TestCase):
             self.assertEqual(res.code, 0, res.render())
             self.assertEqual(fake.killed, "-INT")  # SIGINT so the mp4 gets finished
             self.assertEqual(fake.pulled, cur["remote"])
-            self.assertIn(f"rm -f {cur['remote']} {cur['remote']}.log", fake.calls)
+            self.assertTrue(any(isinstance(c, str) and c.startswith(f"rm -f {cur['remote']} {cur['remote']}.log")
+                                for c in fake.calls))
+            self.assertFalse(any("消せませんでした" in l for l in res.lines))
             self.assertNotIn("record", ctx.dstate)
             self.assertTrue(Path(res.data["video"]).is_file())
             self.assertTrue(res.head.startswith("record stop（2.5 秒）"))
@@ -1109,6 +1133,46 @@ class RecordCliTest(unittest.TestCase):
             res = cli.c_record(ctx, self.args("stop"))
             self.assertEqual(res.code, 0, res.render())
             self.assertEqual(fake.killed, "-INT")  # found and finished properly, not pulled half-written
+
+    def test_ctrl_c_while_starting_stops_the_recorder(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, ctx, fake = self.make(tmp)
+            with mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                cli.c_record(ctx, self.args(for_=2.0, then=["tap", "3"]))
+            self.assertTrue(any(isinstance(c, str) and c.startswith("pkill -f 'screenrecor[d]") for c in fake.calls))
+            self.assertNotIn("record", ctx.dstate)
+
+    def test_a_blocked_action_keeps_its_rule_when_the_pull_fails_and_a_leftover_file_is_reported(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
+            cli, ctx, fake = self.make(tmp)
+
+            def blocked(c, a):
+                raise Blocked("foreground", "前面が別のアプリです")
+            with mock.patch.object(cli, "c_tap", blocked), \
+                    mock.patch.object(type(ctx.dev.adb), "run", side_effect=Fail("adb が 180 秒で終わりませんでした")):
+                res = cli.c_record(ctx, self.args(for_=1.0, then=["tap", "3"]))
+            self.assertEqual((res.code, res.rule), (3, "foreground"))
+            orig = type(ctx.dev.adb).sh
+
+            def sh(s_, cmd, timeout=0, check=False):
+                return "/data/local/tmp/x.mp4\n" if cmd.startswith("rm -f") else orig(s_, cmd, timeout, check)
+            type(ctx.dev.adb).sh = sh
+            ctx.dstate.pop("record", None)
+            cli.c_record(ctx, self.args("start"))
+            res = cli.c_record(ctx, self.args("stop"))
+            self.assertIn("端末からファイルを消せませんでした: /data/local/tmp/x.mp4", res.lines)
+
+    def test_frames_reads_only_and_never_saves_the_state(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, ctx, fake = self.make(tmp)
+            with mock.patch.object(cli.record, "frames", return_value=([], {})):
+                with self.assertRaises(Fail):  # no recording yet
+                    cli.c_record(ctx, self.args("frames"))
+            self.assertTrue(ctx.skip_final_save)
 
     def test_stop_leaves_another_screenrecord_alone(self):
         with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():

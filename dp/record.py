@@ -24,7 +24,8 @@ THUMB_W = 360  # width of one picture in the contact sheet
 SHEET_COLS = 4
 FFMPEG_TIMEOUT = 60
 LOOKBACK = 1.0  # seconds decoded before each frame time
-OURS = re.compile(r"\d{2}_[\d.]+s\.png|sheet\.png")
+OURS = re.compile(r"\d{2}_\d{3}\.\d{2}s\.png|sheet\.png")
+MARKER = ".dp-frames"  # in every frames folder dp made; dp replaces files only in such folders
 
 
 def remote_path(package: str, t: float, n: int = 0) -> str:
@@ -72,14 +73,22 @@ def tools():
 
 
 def duration(ffprobe: str, video: Path) -> float:
+    return probe(ffprobe, video)[1]
+
+
+def probe(ffprobe: str, video: Path) -> tuple:
+    """(start_time, duration) of the video in seconds."""
     try:
-        p = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
+        p = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=start_time,duration", "-of",
+                            "default=nw=1", str(video)],
                            capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Fail(f"ffprobe が {FFMPEG_TIMEOUT} 秒で終わりませんでした")
+    vals = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
     try:
-        return float(p.stdout.strip())
-    except ValueError:
+        start = float(vals.get("start_time", 0) or 0) if vals.get("start_time") not in ("N/A", None) else 0.0
+        return start, float(vals["duration"])
+    except (KeyError, ValueError):
         raise Fail("動画の長さが読めません（mp4 が壊れているかもしれません）",
                    [l for l in p.stderr.strip().splitlines()[:2]])
 
@@ -120,14 +129,14 @@ def _ffmpeg(args):
         pass
 
 
-def extract(ffmpeg: str, video: Path, times, out_dir: Path) -> list:
+def extract(ffmpeg: str, video: Path, times, out_dir: Path, t0: float = 0.0) -> list:
     """The frame on screen at each time (the last one shown at or before it), shrunk to the size dp's
     screenshots use. Returns [(time, path)], failed ones left out.
 
     A plain `-ss t` gives the first frame at or after t. screenrecord writes a frame only when the screen
     changes, so that can be a later state. Instead decode a short window before t, keep only frames whose
     own timestamp is <= t, and write the last one; when the screen did not change in that window, decode
-    from the start.
+    from the start. `t0` is the video's start_time: -ss counts from it, select's t does not.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -138,7 +147,7 @@ def extract(ffmpeg: str, video: Path, times, out_dir: Path) -> list:
                 break
             # -copyts keeps the video's own times, so select picks by real timestamps; -t only bounds the reading
             _ffmpeg([ffmpeg, "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{t - start + 0.2:.3f}", "-copyts",
-                     "-i", str(video), "-vf", f"select='lte(t\\,{t:.3f})'", "-fps_mode", "passthrough",
+                     "-i", str(video), "-vf", f"select='lte(t\\,{t0 + t + 0.0005:.4f})'", "-fps_mode", "passthrough",
                      "-update", "1", str(path)])
         if not path.exists():
             continue
@@ -187,19 +196,23 @@ def frames(video: Path, count=DEFAULT_FRAMES, start=None, end=None, offsets=(), 
         return (["ffmpeg（と ffprobe）がないのでコマの画像は作れません。mp4 だけ取り出しました",
                  "入れると dp record frames で切り出せます"], {"frames": []})
     ffmpeg, ffprobe = found
-    dur = duration(ffprobe, video)
+    t0, dur = probe(ffprobe, video)
     times = frame_times(dur, count, start, end)
     # dp's own recordings are video.mp4 with record.json in a run folder; any other mp4 gets folders named after it
     ours = video.name == "video.mp4" and video.with_name("record.json").exists()
     out_dir = video.parent / f"{'frames' if ours else video.stem + '-frames'}{tag}"
     stage = Path(tempfile.mkdtemp(prefix=".frames-", dir=video.parent))
     try:
-        got = extract(ffmpeg, video, times, stage)
+        if out_dir.exists() and not (out_dir / MARKER).exists() and any(out_dir.iterdir()):
+            raise Fail(f"{rel(out_dir)} は dp が作ったフォルダではありません（中を消さないように止めました）",
+                       ["mp4 を別の場所に置いてから dp record frames してください"])
+        got = extract(ffmpeg, video, times, stage, t0)
         if not got:
             raise Fail("コマを切り出せません（ffmpeg が失敗しました）", [str(video)])
         sheet([p for _, p in got], [label_for(t, offsets) for t, _ in got], stage / "sheet.png")
         # only now replace the earlier frames of the same folder (only files with dp's own names)
         out_dir.mkdir(exist_ok=True)
+        (out_dir / MARKER).touch()
         for old in out_dir.iterdir():
             if OURS.fullmatch(old.name):
                 old.unlink()

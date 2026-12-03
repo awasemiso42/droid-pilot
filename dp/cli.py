@@ -1370,20 +1370,33 @@ def _rec_start(ctx, a, label="record start", secs=None):
            "boot_id": boot}
     ctx.dstate["record"] = cur
     ctx.state.save()
-    out = dev.adb.sh(record.command(remote, secs, a.size, a.bitrate) + "; date +%s.%N", timeout=15)
-    lines = [l.strip() for l in out.splitlines() if l.strip()]
-    if lines and lines[0].isdigit():
-        cur["pid"] = int(lines[0])
-        try:  # Android 7-8 toybox prints no fraction for %N; then the step time is the best guess
-            cur["start_t"] = float(lines[1]) if len(lines) > 1 else dev_t
-        except ValueError:
-            cur["start_t"] = dev_t
-        ctx.state.save()
-        time.sleep(0.8)
-    if not cur["pid"] or not _rec_alive(dev, cur):
+    def give_up():
         log = dev.adb.sh(f"pkill -f {record.find_pattern(remote)} 2>/dev/null; sleep 0.5; cat {remote}.log 2>/dev/null; "
                          f"rm -f {remote} {remote}.log", timeout=10)
         ctx.dstate.pop("record", None)
+        ctx.state.save()
+        return log
+
+    try:
+        out = dev.adb.sh(record.command(remote, secs, a.size, a.bitrate) + "; date +%s.%N", timeout=15)
+        lines = [l.strip() for l in out.splitlines() if l.strip()]
+        if lines and lines[0].isdigit():
+            cur["pid"] = int(lines[0])
+            try:  # Android 7-8 toybox prints no fraction for %N
+                cur["start_t"] = float(lines[1])
+            except (ValueError, IndexError):
+                cur["start_t"] = dev_t if dev_t is not None else dev.epoch()
+            ctx.state.save()
+            time.sleep(0.8)
+        alive = bool(cur["pid"]) and _rec_alive(dev, cur)
+    except BaseException:  # Ctrl-C or adb trouble while starting: do not leave a recorder running
+        try:
+            give_up()
+        except Fail:
+            pass
+        raise
+    if not alive:
+        log = give_up()
         hint = ["大きな画面で失敗するときは --size 1280x800 のように小さくしてみてください"]
         why = [l.strip() for l in (log + ("" if cur["pid"] else out)).splitlines() if l.strip()][:3]
         res = ng(f"{label}: screenrecord を始められません", why + hint)
@@ -1434,12 +1447,14 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
         ctx.journal(n, label, res, dev_t)
         return res
     part.replace(video)  # only a complete pull is ever called video.mp4
-    dev.adb.sh(f"rm -f {remote} {remote}.log", timeout=15)
+    left = dev.adb.sh(f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null", timeout=15).strip()
     ctx.dstate.pop("record", None)
     steps = _trace_steps(ctx, cur, n, dev_t, label)
     meta = {"package": _rec_package(ctx), "start_t": cur["start_t"], "steps": steps}
     video.with_name("record.json").write_text(json.dumps(meta, ensure_ascii=False))
     lines = list(extra)
+    if left:
+        lines.append(f"端末からファイルを消せませんでした: {left.replace(chr(10), ' ')}")
     if ended_early:
         lines.append(f"--max {cur.get('max', '?')} 秒で自動で止まっていました。そのあとの操作は入っていません")
     lines.append("動画は最後に画面が変わったところで終わります（止めた時刻より短いことがあります）")
@@ -1459,6 +1474,7 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
 
 
 def _rec_frames(ctx, a):
+    ctx.skip_final_save = True  # reads only; its state copy may be older than a recording started meanwhile
     if a.file:
         video = Path(a.file).expanduser()
     else:
@@ -1521,7 +1537,10 @@ def _rec_for(ctx, a):
             pass
         raise
     extra = [f"操作: {r.first_line()}", *[f"  {l}" for l in r.lines[:6]]] if r else []
-    res = _rec_stop(ctx, a, "record stop", extra)
+    try:
+        res = _rec_stop(ctx, a, "record stop", extra)
+    except Fail as e:
+        res = e.result()
     if r is not None and not r.ok:
         # the action failed: its status and rule come first, with what happened to the recording below
         note = "録画は取り出しました" if res.ok else f"録画: {res.first_line()}"
