@@ -1339,6 +1339,16 @@ def _rec_alive(dev, cur) -> bool:
         and cur["remote"] in cmdline
 
 
+def _rec_remove(dev, remote) -> str:
+    """Removes the recording and its log from the device. Returns "" only when the device confirmed both are
+    gone; otherwise what is left (or why it could not tell), so the entry is kept for another try."""
+    out = dev.adb.sh(f"rm -f {remote} {remote}.log; if [ -e {remote} ] || [ -e {remote}.log ]; "
+                     f"then ls {remote} {remote}.log 2>/dev/null; else echo DP_CLEAN; fi", timeout=15).strip()
+    if out == "DP_CLEAN":
+        return ""
+    return out.replace("\n", " ") or "端末から返事がありません"
+
+
 def _rec_package(ctx):
     return ctx.app.package if ctx.app else "screen"
 
@@ -1418,12 +1428,12 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
         found = dev.adb.sh(f"pgrep -f {record.find_pattern(remote)} 2>/dev/null", timeout=10).split()
         cur["pid"] = int(found[0]) if found and found[0].isdigit() else 0
     if cur.get("pulled"):  # an earlier stop saved the video but could not remove the device files
-        left = dev.adb.sh(f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null", timeout=15).strip()
+        left = _rec_remove(dev, remote)
         if left:
-            res = ng(f"{label}: 端末からファイルを消せません: {left.replace(chr(10), ' ')}", [f"動画: {cur['pulled']}"])
+            res = ng(f"{label}: 端末からファイルを消せません: {left}", [f"動画: {rel(cur['pulled'])}"])
         else:
             ctx.dstate.pop("record", None)
-            res = ok(f"{label}: 端末に残っていたファイルを消しました", [f"動画: {cur['pulled']}"])
+            res = ok(f"{label}: 端末に残っていたファイルを消しました", [f"動画: {rel(cur['pulled'])}"])
         ctx.journal(n, label, res, dev_t)
         return res
     pid = int(cur["pid"])
@@ -1465,14 +1475,14 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
     meta = {"package": _rec_package(ctx), "start_t": cur["start_t"], "steps": steps}
     video.with_name("record.json").write_text(json.dumps(meta, ensure_ascii=False))
     part.replace(video)  # only a complete pull is ever called video.mp4
-    cur["pulled"] = rel(video)
+    cur["pulled"] = str(video)
     ctx.state.save()
-    left = dev.adb.sh(f"rm -f {remote} {remote}.log; ls {remote} {remote}.log 2>/dev/null", timeout=15).strip()
+    left = _rec_remove(dev, remote)
     if not left:
         ctx.dstate.pop("record", None)
     lines = list(extra)
     if left:
-        lines.append(f"端末からファイルを消せませんでした: {left.replace(chr(10), ' ')}（dp record stop でもう一度消します）")
+        lines.append(f"端末からファイルを消せませんでした: {left}（dp record stop でもう一度消します）")
     if ended_early:
         lines.append(f"--max {cur.get('max', '?')} 秒で自動で止まっていました。そのあとの操作は入っていません")
     lines.append("動画は最後に画面が変わったところで終わります（止めた時刻より短いことがあります）")
@@ -1496,10 +1506,10 @@ def _rec_frames(ctx, a):
     if a.file:
         video = Path(a.file).expanduser()
     else:
-        runs = sorted((ctx.state.dir / "runs").glob("*-record*/video.mp4"))
+        runs = list((ctx.state.dir / "runs").glob("*-record*/video.mp4"))
         if not runs:
             raise Fail("録画がありません", ["dp record start → 操作 → dp record stop で録ってください"])
-        video = runs[-1]
+        video = max(runs, key=lambda p: p.stat().st_mtime)  # names sort record-9 after record-10
     if not video.is_file():
         raise Fail(f"ファイルがありません: {a.file}")
     try:

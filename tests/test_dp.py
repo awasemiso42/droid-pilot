@@ -1026,6 +1026,8 @@ class RecordCliTest(unittest.TestCase):
                     return "b1\n"
                 if cmd.startswith("[ -s"):
                     return "yes" if file_on_device else "no"
+                if "DP_CLEAN" in cmd:
+                    return "DP_CLEAN\n"
                 if "cat " in cmd and ".log" in cmd:
                     return "ERROR: unable to configure video/avc codec\n"
                 return ""
@@ -1166,6 +1168,10 @@ class RecordCliTest(unittest.TestCase):
             self.assertIn("端末からファイルを消せませんでした: /data/local/tmp/x.mp4（dp record stop でもう一度消します）",
                           res.lines)
             self.assertTrue(ctx.dstate["record"]["pulled"])  # kept, so another stop can remove them
+            type(ctx.dev.adb).sh = lambda s_, cmd, timeout=0, check=False: "" if cmd.startswith("rm -f") \
+                else orig(s_, cmd, timeout, check)  # adb dropped: no answer is not "removed"
+            self.assertEqual(cli.c_record(ctx, self.args("stop")).code, 1)
+            self.assertIn("record", ctx.dstate)
             type(ctx.dev.adb).sh = orig
             again = cli.c_record(ctx, self.args("stop"))
             self.assertIn("残っていたファイルを消しました", again.head)
