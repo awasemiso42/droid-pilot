@@ -26,6 +26,8 @@ class State:
             self.data = {}
 
     def save(self):
+        if getattr(self, "frozen", False):  # this process lost a lock race: its copy may be stale
+            return
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False))
         tmp.replace(self.path)

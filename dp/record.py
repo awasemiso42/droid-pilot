@@ -16,19 +16,22 @@ from .state import rel
 
 REMOTE_DIR = "/data/local/tmp"
 MAX_SECS = 180  # screenrecord's own limit
-MIN_API = 19
+MIN_API = 24  # toybox with nohup, tr and date +%N
 DEFAULT_FRAMES = 8
 MAX_FRAMES = 24
 THUMB_W = 360  # width of one picture in the contact sheet
 SHEET_COLS = 4
 FFMPEG_TIMEOUT = 60
+LOOKBACK = 1.0  # seconds decoded before each frame time
+OURS = re.compile(r"\d{2}_[\d.]+s\.png|sheet\.png")
 
 
-def remote_path(package: str, t: float) -> str:
-    """A file name of its own per recording, so two apps (or two runs) never share one."""
+def remote_path(package: str, t: float, n: int = 0) -> str:
+    """A file name of its own per recording (app, time, step), so two runs never share one.
+    It is also how dp tells its own screenrecord from any other: the path is on its command line."""
     if not re.fullmatch(r"[A-Za-z0-9_.]+", package):
         raise Fail(f"パッケージ名がおかしいです: {package}")
-    return f"{REMOTE_DIR}/dp-rec-{package}-{int(t)}.mp4"
+    return f"{REMOTE_DIR}/dp-rec-{package}-{int(t)}-{int(n)}.mp4"
 
 
 def command(remote: str, secs: int, size: str = None, bitrate_mbps: float = None) -> str:
@@ -100,22 +103,38 @@ def label_for(t: float, offsets) -> str:
     return f"{t:.2f}s" + (f"  {before[-1].split(':')[0]} の後" if before else "")
 
 
+def _ffmpeg(args):
+    try:
+        subprocess.run(args, capture_output=True, timeout=FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def extract(ffmpeg: str, video: Path, times, out_dir: Path) -> list:
-    """One PNG per time, shrunk to the size dp's screenshots use. Returns [(time, path)] (failed ones left out)."""
+    """The frame on screen at each time (the last one shown at or before it), shrunk to the size dp's
+    screenshots use. Returns [(time, path)], failed ones left out.
+
+    A plain `-ss t` gives the first frame at or after t. screenrecord writes a frame only when the screen
+    changes, so that can be a later state. Instead decode a short window up to t and keep its last frame;
+    when the screen did not change in that window, decode from the start.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
     for i, t in enumerate(times, 1):
         path = out_dir / f"{i:02d}_{t:06.2f}s.png"
-        subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
-                        str(path)], capture_output=True, timeout=FFMPEG_TIMEOUT)
-        if not path.exists():
-            # No frame starts at or after t: screenrecord writes a frame only when the screen changes, so
-            # what was on screen at t is the last frame before it. Decode up to t and keep the last one.
-            subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(video), "-t", f"{t + 0.001:.3f}", "-update", "1",
-                            str(path)], capture_output=True, timeout=FFMPEG_TIMEOUT)
+        for start in [max(0.0, t - LOOKBACK)] + ([0.0] if t > LOOKBACK else []):
+            if path.exists():
+                break
+            _ffmpeg([ffmpeg, "-v", "error", "-y", "-ss", f"{start:.3f}", "-i", str(video),
+                     "-t", f"{t - start + 0.001:.3f}", "-update", "1", str(path)])
         if not path.exists():
             continue
-        img = Image.open(path).convert("RGB")
+        try:
+            with Image.open(path) as im:
+                img = im.convert("RGB")
+        except OSError:
+            path.unlink(missing_ok=True)
+            continue
         small, _ = shot.to_shot(img)
         if small.size != img.size:
             small.save(path)
@@ -125,7 +144,10 @@ def extract(ffmpeg: str, video: Path, times, out_dir: Path) -> list:
 
 def sheet(paths, labels, out: Path, cols=SHEET_COLS, thumb_w=THUMB_W) -> Path:
     """All frames on one image, in order, each with its time label, for a single look."""
-    imgs = [Image.open(p).convert("RGB") for p in paths]
+    imgs = []
+    for p in paths:
+        with Image.open(p) as im:
+            imgs.append(im.convert("RGB"))
     if not imgs:
         raise Fail("コマがありません")
     k = thumb_w / imgs[0].width
@@ -154,10 +176,13 @@ def frames(video: Path, count=DEFAULT_FRAMES, start=None, end=None, offsets=(), 
     ffmpeg, ffprobe = found
     dur = duration(ffprobe, video)
     times = frame_times(dur, count, start, end)
-    out_dir = video.parent / (f"frames{tag}" if tag else "frames")
+    # dp's own recordings are video.mp4 in a run folder; any other mp4 gets folders named after it
+    base = "frames" if video.name == "video.mp4" else f"{video.stem}-frames"
+    out_dir = video.parent / f"{base}{tag}"
     if out_dir.exists():
-        for old in out_dir.glob("*.png"):
-            old.unlink()
+        for old in out_dir.iterdir():
+            if OURS.fullmatch(old.name):  # only what an earlier run of this wrote
+                old.unlink()
     got = extract(ffmpeg, video, times, out_dir)
     if not got:
         raise Fail("コマを切り出せません（ffmpeg が失敗しました）", [str(video)])

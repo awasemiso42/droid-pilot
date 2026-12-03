@@ -901,8 +901,8 @@ class RecordTest(unittest.TestCase):
             record.command("/x", 5, "1280;rm -rf /")
         with self.assertRaises(Fail):
             record.remote_path("a;b", 1)
-        self.assertEqual(record.remote_path("com.example.notes", 1700000100.7),
-                         "/data/local/tmp/dp-rec-com.example.notes-1700000100.mp4")
+        self.assertEqual(record.remote_path("com.example.notes", 1700000100.7, 12),
+                         "/data/local/tmp/dp-rec-com.example.notes-1700000100-12.mp4")
 
     def test_frame_times_cover_the_window_and_stay_inside_the_video(self):
         self.assertEqual(record.frame_times(4.0, 5), [0.0, 0.988, 1.975, 2.963, 3.95])
@@ -935,14 +935,33 @@ class RecordTest(unittest.TestCase):
             lines, fields = record.frames(video, 6, offsets=[(0.5, "step 2: tap 3")])
             self.assertEqual(len(fields["frames"]), 6)
             self.assertAlmostEqual(fields["duration"], 2.0, delta=0.2)
-            sheet = Image.open(fields["sheet"])
-            self.assertEqual(sheet.width, 4 * (record.THUMB_W + 6) + 6)
+            with Image.open(fields["sheet"]) as sheet:
+                width = sheet.width
+            self.assertEqual(width, 4 * (record.THUMB_W + 6) + 6)
             self.assertIn("コマ 6 枚", lines[0])
             # a window goes into its own folder, so the first look is kept
             _, f2 = record.frames(video, 3, 0.5, 1.0, tag="_0.5-1")
             self.assertEqual(len(f2["frames"]), 3)
             self.assertTrue(all("frames_0.5-1" in p for p in f2["frames"]))
-            self.assertEqual(len(list((Path(tmp) / "frames").glob("*.png"))), 7)  # 6 frames + sheet
+            mine = Path(tmp) / "frames" / "notes.png"
+            mine.write_bytes(b"x")
+            record.frames(video, 6)  # a second run replaces only what it wrote
+            self.assertEqual(len(list((Path(tmp) / "frames").glob("*.png"))), 8)  # 6 frames + sheet + notes.png
+
+    @unittest.skipUnless(record.tools(), "ffmpeg がない")
+    def test_a_frame_shows_the_screen_at_its_time_not_the_next_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            red, blue, video = Path(tmp) / "r.png", Path(tmp) / "b.png", Path(tmp) / "vfr.mp4"
+            Image.new("RGB", (64, 64), (255, 0, 0)).save(red)
+            Image.new("RGB", (64, 64), (0, 0, 255)).save(blue)
+            lst = Path(tmp) / "l.txt"  # red at 0 s, blue from 3 s: like screenrecord, no frames in between
+            lst.write_text(f"file '{red}'\nduration 3\nfile '{blue}'\nduration 1\nfile '{blue}'\n")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-fps_mode", "vfr",
+                            "-pix_fmt", "yuv420p", str(video)], check=True, timeout=60)
+            _, fields = record.frames(video, 1, 2.0, 2.0)
+            with Image.open(fields["frames"][0]) as im:
+                r, g, b = im.convert("RGB").getpixel((32, 32))
+            self.assertGreater(r, b)  # still red at 2 s
 
 
 class RecordCliTest(unittest.TestCase):
@@ -952,7 +971,7 @@ class RecordCliTest(unittest.TestCase):
         import types
         from dp import cli, config
         from dp.state import State
-        fake = types.SimpleNamespace(calls=[], alive=False, killed=None, pulled=None)
+        fake = types.SimpleNamespace(calls=[], alive=False, killed=None, pulled=None, remote="?", other=False)
         app = config.App(name="notes", package="com.example.notes", repo=Path(tmp), launch=".MainActivity")
 
         class Adb:
@@ -969,17 +988,20 @@ class RecordCliTest(unittest.TestCase):
                     return "1700000100.5\n"
                 if cmd.startswith("nohup screenrecord"):
                     fake.alive = alive_after_start
+                    fake.remote = re.search(r"(/data/local/tmp/\S+\.mp4) ", cmd).group(1)
                     return "4321\n1700000100.9\n"
                 if cmd.startswith("kill"):
                     fake.killed, fake.alive = cmd.split()[1], False
                     return ""
                 if "boot_id" in cmd and "cmdline" in cmd:
-                    return "b1\n" + ("screenrecord --time-limit 30 x " if fake.alive else "")
+                    if fake.other:  # the pid now belongs to another screenrecord
+                        return "b1\nscreenrecord /sdcard/theirs.mp4 "
+                    return "b1\n" + (f"screenrecord --time-limit 30 {fake.remote} " if fake.alive else "")
                 if "boot_id" in cmd:
                     return "b1\n"
                 if cmd.startswith("[ -s"):
                     return "yes" if file_on_device else "no"
-                if cmd.startswith("cat ") and ".log" in cmd:
+                if "cat " in cmd and ".log" in cmd:
                     return "ERROR: unable to configure video/avc codec\n"
                 return ""
 
@@ -1039,7 +1061,7 @@ class RecordCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
             cli, ctx, fake = self.make(tmp, file_on_device=False)
             self.assertIn("録画していません", cli.c_record(ctx, self.args("stop")).head)
-            cli.c_record(ctx, self.args("start"))
+            self.assertEqual(cli.c_record(ctx, self.args("start")).code, 0)
             res = cli.c_record(ctx, self.args("stop"))
             self.assertIn("ファイルが端末にありません", res.head)
             self.assertNotIn("record", ctx.dstate)
@@ -1063,6 +1085,51 @@ class RecordCliTest(unittest.TestCase):
             self.assertIn(f"--time-limit {2 + cli.RECORD_SLACK}", started)
             for bad in (["record", "start"], ["-s", "x", "tap", "3"]):
                 self.assertEqual(cli.c_record(ctx, self.args(for_=1.0, then=bad)).code, 1)
+
+    def test_stop_leaves_another_screenrecord_alone(self):
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
+            cli, ctx, fake = self.make(tmp)
+            cli.c_record(ctx, self.args("start"))
+            fake.other = True
+            res = cli.c_record(ctx, self.args("stop"))
+            self.assertIsNone(fake.killed)
+            self.assertIn("自動で止まっていました", " ".join(res.lines))
+
+    def test_a_failed_start_cleans_up_and_a_busy_lock_does_not_save(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
+            cli, ctx, fake = self.make(tmp, alive_after_start=False)
+            cli.c_record(ctx, self.args("start"))
+            self.assertTrue(any(isinstance(c, str) and c.startswith("pkill -INT -f /data/local/tmp/dp-rec-")
+                                for c in fake.calls))
+            with open(ctx.state.dir / "record.lock", "w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with self.assertRaises(Fail):
+                    cli.c_record(ctx, self.args("stop"))
+            self.assertTrue(ctx.state.frozen)
+
+    def test_for_reports_a_failed_action_and_still_stops_on_ctrl_c(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
+            cli, ctx, fake = self.make(tmp)
+            with mock.patch.object(cli, "c_tap", lambda c, a: cli.ng("tap: 見つかりません")):
+                res = cli.c_record(ctx, self.args(for_=2.0, then=["tap", "text:x"]))
+            self.assertEqual(res.code, 1)
+            self.assertIn("NG", res.head)
+            self.assertIn("video", res.data)
+
+            def interrupted(c, a):
+                raise KeyboardInterrupt
+            fake.killed = None
+            with mock.patch.object(cli, "c_tap", interrupted), self.assertRaises(KeyboardInterrupt):
+                cli.c_record(ctx, self.args(for_=2.0, then=["tap", "3"]))
+            self.assertEqual(fake.killed, "-INT")
+            self.assertNotIn("record", ctx.dstate)
+            for bad in (["raw", "shell", "ls"], ["register", "x"], []):
+                self.assertEqual(cli.c_record(ctx, self.args(for_=1.0, then=bad)).code, 1)
+            self.assertEqual(cli.c_record(ctx, self.args(for_=500.0)).code, 1)
+            with self.assertRaises(Fail):
+                cli.c_record(ctx, self.args(for_=float("inf")))
 
     def test_argument_combinations(self):
         with tempfile.TemporaryDirectory() as tmp:

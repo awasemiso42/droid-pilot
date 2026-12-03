@@ -1270,6 +1270,7 @@ def _dev_lock(ctx, key, busy):
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            ctx.state.frozen = True  # do not write this process's stale copy over the other one's result
             raise Fail(busy, ["終わるのを待って、その結果を見てください"])
         disk = State(ctx.app).data
         cur = disk.get("devices", {}).get(ctx.dev.serial, {}).get(key)
@@ -1322,17 +1323,28 @@ def c_trace(ctx, a):
 
 RECORD_WAIT = 15  # seconds screenrecord may take to finish the mp4 after SIGINT
 RECORD_SLACK = 30  # --for: the device-side limit covers the command too, plus this
+# Commands that may run inside `dp record --for N -- …`: actions on the screen and looking at it.
+RECORD_NESTED = {"tap", "long", "type", "key", "swipe", "scroll", "draw", "zoom", "wait", "expect", "launch",
+                 "stop", "mark", "screen", "shot"}
 
 
 def _rec_alive(dev, cur) -> bool:
-    """True only when the recorded pid is still our screenrecord (same boot, and its cmdline says so)."""
+    """True only when the recorded pid is still our screenrecord: same boot, and writing our own file."""
     out = dev.adb.sh(f"cat {BOOT_ID}; tr '\\0' ' ' < /proc/{int(cur['pid'])}/cmdline 2>/dev/null", timeout=10)
     boot, _, cmdline = out.partition("\n")
-    return boot.strip() == cur.get("boot_id") and "screenrecord" in cmdline
+    return bool(cur.get("boot_id")) and boot.strip() == cur["boot_id"] and "screenrecord" in cmdline \
+        and cur["remote"] in cmdline
 
 
 def _rec_package(ctx):
     return ctx.app.package if ctx.app else "screen"
+
+
+def _rec_check_numbers(a):
+    for name in ("for_", "bitrate", "from_", "to"):
+        v = getattr(a, name, None)
+        if v is not None and not math.isfinite(v):
+            raise Fail(f"record: --{name.rstrip('_')} は数で: {v}")
 
 
 def _rec_start(ctx, a, label="record start", secs=None):
@@ -1346,25 +1358,31 @@ def _rec_start(ctx, a, label="record start", secs=None):
     secs = record.clamp_secs(a.max if secs is None else secs)
     record.command("/x", secs, a.size, a.bitrate)  # bad options fail before the step is counted
     n, dev_t = ctx.step(label)
-    remote = record.remote_path(_rec_package(ctx), dev_t or time.time())
-    out = dev.adb.sh(record.command(remote, secs, a.size, a.bitrate) + "; date +%s.%N", timeout=15)
-    nums = re.findall(r"^\s*([\d.]+)\s*$", out, re.M)
-    if len(nums) < 2:
-        res = ng(f"{label}: screenrecord を始められません", [l for l in out.strip().splitlines()[:3]])
-        ctx.journal(n, f"record start --max {secs}", res, dev_t)
-        return res
-    cur = {"pid": int(float(nums[0])), "remote": remote, "start_t": float(nums[1]), "n": n,
-           "step": f"step {n}: {label}", "max": secs, "boot_id": dev.adb.sh(f"cat {BOOT_ID}", timeout=10).strip()}
-    time.sleep(0.8)
-    if not _rec_alive(dev, cur):
-        log = dev.adb.sh(f"cat {remote}.log 2>/dev/null; rm -f {remote} {remote}.log", timeout=10)
-        hint = ["大きな画面で失敗するときは --size 1280x800 のように小さくしてみてください"]
-        res = ng(f"{label}: screenrecord がすぐ終わりました", [l.strip() for l in log.splitlines() if l.strip()][:3] + hint)
-        ctx.journal(n, f"record start --max {secs}", res, dev_t)
-        return res
+    remote = record.remote_path(_rec_package(ctx), dev_t or time.time(), n)
+    cmd = f"record start --max {secs}"
+    boot = dev.adb.sh(f"cat {BOOT_ID}", timeout=10).strip()
+    # Saved before the recorder starts, so a later `dp record stop` can always find and clean it up.
+    cur = {"pid": 0, "remote": remote, "start_t": dev_t, "n": n, "step": f"step {n}: {label}", "max": secs,
+           "boot_id": boot}
     ctx.dstate["record"] = cur
+    ctx.state.save()
+    out = dev.adb.sh(record.command(remote, secs, a.size, a.bitrate) + "; date +%s.%N", timeout=15)
+    nums = re.findall(r"^\s*(\d+(?:\.\d+)?)\s*$", out, re.M)
+    if len(nums) >= 2:
+        cur["pid"], cur["start_t"] = int(float(nums[0])), float(nums[1])
+        ctx.state.save()
+        time.sleep(0.8)
+    if len(nums) < 2 or not _rec_alive(dev, cur):
+        log = dev.adb.sh(f"pkill -INT -f {remote} 2>/dev/null; cat {remote}.log 2>/dev/null; rm -f {remote} {remote}.log",
+                         timeout=10)
+        ctx.dstate.pop("record", None)
+        hint = ["大きな画面で失敗するときは --size 1280x800 のように小さくしてみてください"]
+        why = [l.strip() for l in (log + ("" if len(nums) >= 2 else out)).splitlines() if l.strip()][:3]
+        res = ng(f"{label}: screenrecord を始められません", why + hint)
+        ctx.journal(n, cmd, res, dev_t)
+        return res
     res = ok(f"{label}（step {n}。最大 {secs} 秒）", ["操作したあと dp record stop で取り出します"], max_secs=secs)
-    ctx.journal(n, f"record start --max {secs}", res, dev_t)
+    ctx.journal(n, cmd, res, dev_t)
     return res
 
 
@@ -1375,34 +1393,35 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
         return ng(f"{label}: 録画していません", ["dp record start から始めてください",
                                                "直前に別の dp record stop が取り出していれば dp record frames で見られます"])
     n, dev_t = ctx.step(label)
-    pid = int(cur["pid"])
+    pid, remote = int(cur["pid"]), cur["remote"]
     ended_early = not _rec_alive(dev, cur)
     if not ended_early:
         dev.adb.sh(f"kill -INT {pid} 2>/dev/null", timeout=10)  # SIGINT lets screenrecord finish the mp4
-        for _ in range(RECORD_WAIT * 2):
-            if not _rec_alive(dev, cur):
-                break
+        deadline = time.monotonic() + RECORD_WAIT
+        while _rec_alive(dev, cur):
+            if time.monotonic() > deadline:
+                res = ng(f"{label}: screenrecord が {RECORD_WAIT} 秒たっても終わりません",
+                         [f"もう一度 dp record stop を実行してください（pid {pid}）"])
+                ctx.journal(n, label, res, dev_t)
+                return res
             time.sleep(0.5)
-        else:
-            res = ng(f"{label}: screenrecord が {RECORD_WAIT} 秒たっても終わりません",
-                     [f"もう一度 dp record stop を実行してください（pid {pid}）"])
-            ctx.journal(n, label, res, dev_t)
-            return res
-    remote = cur["remote"]
-    if "yes" not in dev.adb.sh(f"[ -s {remote} ] && echo yes || echo no", timeout=10):
+    if dev.adb.sh(f"[ -s {remote} ] && echo yes || echo no", timeout=10).strip() != "yes":
         log = dev.adb.sh(f"cat {remote}.log 2>/dev/null; rm -f {remote} {remote}.log", timeout=10)
         ctx.dstate.pop("record", None)
         res = ng(f"{label}: 録画のファイルが端末にありません", [l.strip() for l in log.splitlines() if l.strip()][:3]
                  + ["dp record start からやり直してください"])
         ctx.journal(n, label, res, dev_t)
         return res
-    video = ctx.state.run_dir("record") / "video.mp4"
-    p = dev.adb.run("pull", remote, str(video), timeout=180)
-    if p.returncode != 0 or not video.exists():
+    run = ctx.state.run_dir("record")
+    part, video = run / "video.mp4.part", run / "video.mp4"
+    p = dev.adb.run("pull", remote, str(part), timeout=180)
+    if p.returncode != 0 or not part.exists():
+        part.unlink(missing_ok=True)
         err = [l.strip() for l in (p.stderr + p.stdout).splitlines() if l.strip()][:3]
         res = ng(f"{label}: 動画を取り出せません（もう一度 dp record stop できます）", err)
         ctx.journal(n, label, res, dev_t)
         return res
+    part.replace(video)  # only a complete pull is ever called video.mp4
     dev.adb.sh(f"rm -f {remote} {remote}.log", timeout=15)
     ctx.dstate.pop("record", None)
     steps = _trace_steps(ctx, cur, n, dev_t, label)
@@ -1450,37 +1469,54 @@ def _rec_frames(ctx, a):
 def _rec_for(ctx, a):
     """Record for --for seconds; with `-- <dp command>` the command runs right after the recording starts."""
     sub = None
-    if a.then:
-        sub = build_parser().parse_args(a.then)
-        if not getattr(sub, "func", None) or sub.cmd == "record":
-            return ng("record --for: -- のあとには dp の操作を 1 つ書いてください（record 以外）")
+    if a.then is not None:
+        if not a.then:
+            return ng("record --for: -- のあとに dp の操作を書いてください（例 dp record --for 3 -- tap 5）")
+        try:
+            sub = build_parser().parse_args(_fix_flow_save_args(a.then))
+        except SystemExit:
+            return ng(f"record --for: -- のあとの操作が読めません: {' '.join(a.then)}")
+        if getattr(sub, "cmd", None) not in RECORD_NESTED:
+            return ng(f"record --for: -- のあとには画面の操作を 1 つ（{' '.join(sorted(RECORD_NESTED))}）")
         for key in ("serial", "app", "json"):
             if hasattr(sub, key):
                 return ng(f"record --for: -s / -a / --json は record の前に書いてください（{' '.join(a.then[:3])} …）")
         sub.serial, sub.app = a.serial, a.app
-    secs = max(0.5, a.for_)
+    secs = a.for_
+    if not 0 < secs <= record.MAX_SECS - RECORD_SLACK:
+        return ng(f"record --for: 0 より大きく {record.MAX_SECS - RECORD_SLACK} 秒までにしてください")
     res = _rec_start(ctx, a, "record start", secs + RECORD_SLACK)
     if not res.ok:
         return res
     t0 = time.time()
-    extra = []
-    if sub:
-        try:
-            r = sub.func(ctx, sub)
-        except Fail as e:
-            r = e.result()
-        extra = [f"操作: {r.first_line()}", *[f"  {l}" for l in r.lines[:6]]]
-    left = secs - (time.time() - t0)
-    if left > 0:
-        time.sleep(left)
-    return _rec_stop(ctx, a, "record stop", extra)
+    r = None
+    try:
+        if sub:
+            try:
+                r = sub.func(ctx, sub)
+            except Fail as e:
+                r = e.result()
+        left = secs - (time.time() - t0)
+        if left > 0:
+            time.sleep(left)
+    finally:
+        extra = [f"操作: {r.first_line()}", *[f"  {l}" for l in r.lines[:6]]] if r else []
+        res = _rec_stop(ctx, a, "record stop", extra)
+    if r is not None and not r.ok and res.ok:
+        # the action failed: say so first, with the recording still there to look at
+        res = Result(f"record --for: 操作が {r.first_line().split()[0]} でした（録画は取り出しました）", res.lines,
+                     r.code, rule=r.rule, data=res.data)
+    return res
 
 
 def c_record(ctx, a):
     """Screen recording: start / stop on the device, the mp4 pulled into .dp/, and frames cut out on the PC."""
-    if a.then and a.for_ is None:
+    _rec_check_numbers(a)
+    if a.then is not None and a.for_ is None:
         return ng("record: -- のあとの操作には --for 秒 が要ります（例 dp record --for 5 -- tap 3）")
     if a.what == "frames":
+        if a.for_ is not None:
+            return ng("record frames: --for は使えません")
         return _rec_frames(ctx, a)
     if (a.what is None) == (a.for_ is None):
         return ng("record: start / stop / frames か、--for 秒 のどちらかにしてください")
@@ -1745,7 +1781,7 @@ def main(argv=None):
         i += 2 if argv[i] in ("-s", "-a") else 1
     argv = argv[:i] + _fix_flow_save_args(argv[i:])
     then = None
-    if argv[i:i + 1] == ["record"] and "--" in argv[i:]:
+    if argv[i:i + 1] == ["record"] and "--" in argv[i:] and any(w == "--for" or w.startswith("--for=") for w in argv[i:argv.index("--", i)]):
         j = argv.index("--", i)
         argv, then = argv[:j], argv[j + 1:]  # `dp record --for 5 -- tap 3`: the command to run while recording
     parser = build_parser()
