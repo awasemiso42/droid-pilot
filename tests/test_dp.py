@@ -15,7 +15,7 @@ import re  # noqa: E402
 
 from PIL import Image, ImageDraw  # noqa: E402
 
-from dp import actions, build, inject, logs, perf, safety, shot, trace, ui, flow  # noqa: E402
+from dp import actions, build, inject, logs, perf, record, safety, shot, trace, ui, flow  # noqa: E402
 from dp.out import Blocked, Fail  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures"
@@ -890,6 +890,205 @@ class TraceCliTest(unittest.TestCase):
             self.assertEqual(r.head, "trace launch warm 300ms（am start 1180ms）")
 
 
+class RecordTest(unittest.TestCase):
+    """The PC side of dp record: the device command line, frame times, labels, and the contact sheet."""
+
+    def test_command_runs_screenrecord_in_the_background_and_prints_its_pid(self):
+        cmd = record.command("/data/local/tmp/dp-rec-a-1.mp4", 500, "1280x800", 8)
+        self.assertTrue(cmd.startswith("nohup screenrecord --time-limit 180 --size 1280x800 --bit-rate 8000000 "))
+        self.assertTrue(cmd.endswith(">/data/local/tmp/dp-rec-a-1.mp4.log 2>&1 & echo $!"))
+        with self.assertRaises(Fail):
+            record.command("/x", 5, "1280;rm -rf /")
+        with self.assertRaises(Fail):
+            record.remote_path("a;b", 1)
+        self.assertEqual(record.remote_path("com.example.notes", 1700000100.7),
+                         "/data/local/tmp/dp-rec-com.example.notes-1700000100.mp4")
+
+    def test_frame_times_cover_the_window_and_stay_inside_the_video(self):
+        self.assertEqual(record.frame_times(4.0, 5), [0.0, 0.988, 1.975, 2.963, 3.95])
+        self.assertEqual(record.frame_times(4.0, 3, 1.0, 2.0), [1.0, 1.5, 2.0])
+        self.assertEqual(record.frame_times(4.0, 1), [1.975])
+        self.assertEqual(record.frame_times(2.0, 2, 1.0, 99), [1.0, 1.95])
+        self.assertEqual(len(record.frame_times(10.0, 500)), record.MAX_FRAMES)
+
+    def test_frames_are_labelled_with_the_step_they_follow(self):
+        steps = [{"n": 4, "cmd": "record start", "dev_t": 100.2}, {"n": 5, "cmd": "tap 3", "dev_t": 101.5},
+                 {"n": 6, "cmd": "record stop", "dev_t": None}]
+        offsets = record.step_offsets(steps, 100.0)
+        self.assertEqual(offsets, [(0.2, "step 4: record start"), (1.5, "step 5: tap 3")])
+        self.assertEqual(record.label_for(0.1, offsets), "0.10s")
+        self.assertEqual(record.label_for(1.75, offsets), "1.75s  step 5 の後")
+
+    def test_without_ffmpeg_only_the_mp4_is_kept_and_it_says_so(self):
+        from unittest import mock
+        with mock.patch.object(record.shutil, "which", return_value=None):
+            lines, fields = record.frames(Path("/nowhere/video.mp4"))
+        self.assertIn("ffmpeg", lines[0])
+        self.assertEqual(fields["frames"], [])
+
+    @unittest.skipUnless(record.tools(), "ffmpeg がない")
+    def test_frames_and_a_contact_sheet_from_a_real_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "video.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x640:rate=10:duration=2",
+                            "-pix_fmt", "yuv420p", str(video)], check=True, timeout=60)
+            lines, fields = record.frames(video, 6, offsets=[(0.5, "step 2: tap 3")])
+            self.assertEqual(len(fields["frames"]), 6)
+            self.assertAlmostEqual(fields["duration"], 2.0, delta=0.2)
+            sheet = Image.open(fields["sheet"])
+            self.assertEqual(sheet.width, 4 * (record.THUMB_W + 6) + 6)
+            self.assertIn("コマ 6 枚", lines[0])
+            # a window goes into its own folder, so the first look is kept
+            _, f2 = record.frames(video, 3, 0.5, 1.0, tag="_0.5-1")
+            self.assertEqual(len(f2["frames"]), 3)
+            self.assertTrue(all("frames_0.5-1" in p for p in f2["frames"]))
+            self.assertEqual(len(list((Path(tmp) / "frames").glob("*.png"))), 7)  # 6 frames + sheet
+
+
+class RecordCliTest(unittest.TestCase):
+    """The device side of dp record, against a fake adb."""
+
+    def make(self, tmp, alive_after_start=True, file_on_device=True):
+        import types
+        from dp import cli, config
+        from dp.state import State
+        fake = types.SimpleNamespace(calls=[], alive=False, killed=None, pulled=None)
+        app = config.App(name="notes", package="com.example.notes", repo=Path(tmp), launch=".MainActivity")
+
+        class Adb:
+            def run(s, *a, input=None, **k):
+                fake.calls.append(a)
+                if a[0] == "pull":
+                    fake.pulled = a[1]
+                    Path(a[2]).write_bytes(b"mp4")
+                return subprocess.CompletedProcess(a, 0, "", "")
+
+            def sh(s, cmd, timeout=0, check=False):
+                fake.calls.append(cmd)
+                if cmd.startswith("log -t"):
+                    return "1700000100.5\n"
+                if cmd.startswith("nohup screenrecord"):
+                    fake.alive = alive_after_start
+                    return "4321\n1700000100.9\n"
+                if cmd.startswith("kill"):
+                    fake.killed, fake.alive = cmd.split()[1], False
+                    return ""
+                if "boot_id" in cmd and "cmdline" in cmd:
+                    return "b1\n" + ("screenrecord --time-limit 30 x " if fake.alive else "")
+                if "boot_id" in cmd:
+                    return "b1\n"
+                if cmd.startswith("[ -s"):
+                    return "yes" if file_on_device else "no"
+                if cmd.startswith("cat ") and ".log" in cmd:
+                    return "ERROR: unable to configure video/avc codec\n"
+                return ""
+
+        dev = types.SimpleNamespace(serial="x", api=34, adb=Adb(), epoch=lambda: 1.0)
+        ctx = cli.Ctx.__new__(cli.Ctx)
+        ctx.args, ctx.app, ctx.state, ctx._dev, ctx.in_flow, ctx.flow_yes = types.SimpleNamespace(), app, State(app), dev, False, False
+        return cli, ctx, fake
+
+    def args(self, what=None, **kw):
+        import types
+        base = dict(what=what, file=None, max=30, for_=None, frames=4, from_=None, to=None, size=None, bitrate=None,
+                    then=None, serial=None, app=None)
+        return types.SimpleNamespace(**{**base, **kw})
+
+    def no_sleep(self):
+        from unittest import mock
+        from dp import cli
+        return mock.patch.object(cli.time, "sleep")
+
+    def no_frames(self):
+        from unittest import mock
+        from dp import cli
+        return mock.patch.object(cli.record, "frames", return_value=(["コマ 4 枚"], {"duration": 2.5, "frames": ["a"]}))
+
+    def test_start_then_stop_pulls_the_mp4_and_cleans_the_device(self):
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
+            cli, ctx, fake = self.make(tmp)
+            res = cli.c_record(ctx, self.args("start"))
+            self.assertEqual(res.code, 0, res.render())
+            cur = ctx.dstate["record"]
+            self.assertEqual((cur["pid"], cur["start_t"], cur["boot_id"]), (4321, 1700000100.9, "b1"))
+            self.assertIn("--time-limit 30", [c for c in fake.calls if isinstance(c, str) and "screenrecord" in c][0])
+            again = cli.c_record(ctx, self.args("start"))
+            self.assertEqual(again.code, 1)
+            self.assertIn("録画中", again.head)
+            res = cli.c_record(ctx, self.args("stop"))
+            self.assertEqual(res.code, 0, res.render())
+            self.assertEqual(fake.killed, "-INT")  # SIGINT so the mp4 gets finished
+            self.assertEqual(fake.pulled, cur["remote"])
+            self.assertIn(f"rm -f {cur['remote']} {cur['remote']}.log", fake.calls)
+            self.assertNotIn("record", ctx.dstate)
+            self.assertTrue(Path(res.data["video"]).is_file())
+            self.assertTrue(res.head.startswith("record stop（2.5 秒）"))
+            meta = json.loads(Path(res.data["video"]).with_name("record.json").read_text())
+            self.assertEqual(meta["start_t"], 1700000100.9)
+
+    def test_a_screenrecord_that_dies_at_once_is_reported_with_its_error(self):
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
+            cli, ctx, fake = self.make(tmp, alive_after_start=False)
+            res = cli.c_record(ctx, self.args("start"))
+            self.assertEqual(res.code, 1)
+            self.assertIn("unable to configure", res.lines[0])
+            self.assertIn("--size", res.lines[-1])
+            self.assertNotIn("record", ctx.dstate)
+
+    def test_stop_without_start_and_a_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep():
+            cli, ctx, fake = self.make(tmp, file_on_device=False)
+            self.assertIn("録画していません", cli.c_record(ctx, self.args("stop")).head)
+            cli.c_record(ctx, self.args("start"))
+            res = cli.c_record(ctx, self.args("stop"))
+            self.assertIn("ファイルが端末にありません", res.head)
+            self.assertNotIn("record", ctx.dstate)
+
+    def test_for_runs_the_command_while_recording(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, self.no_sleep(), self.no_frames():
+            cli, ctx, fake = self.make(tmp)
+            ran = []
+
+            def fake_mark(c, a):
+                ran.append((a.text, "record" in c.dstate))
+                return cli.ok("mark done")
+            with mock.patch.object(cli, "c_mark", fake_mark):
+                res = cli.c_record(ctx, self.args(for_=2.0, then=["mark", "hello"]))
+            self.assertEqual(res.code, 0, res.render())
+            self.assertEqual(ran, [("hello", True)])  # ran while the recording was on
+            self.assertIn("操作: OK mark done", res.lines)
+            self.assertEqual(fake.killed, "-INT")
+            started = [c for c in fake.calls if isinstance(c, str) and "screenrecord" in c][0]
+            self.assertIn(f"--time-limit {2 + cli.RECORD_SLACK}", started)
+            for bad in (["record", "start"], ["-s", "x", "tap", "3"]):
+                self.assertEqual(cli.c_record(ctx, self.args(for_=1.0, then=bad)).code, 1)
+
+    def test_argument_combinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, ctx, fake = self.make(tmp)
+            self.assertIn("--for", cli.c_record(ctx, self.args(then=["tap", "3"])).head)
+            self.assertEqual(cli.c_record(ctx, self.args()).code, 1)
+            self.assertEqual(cli.c_record(ctx, self.args("start", for_=3.0)).code, 1)
+            self.assertEqual(fake.calls, [])
+
+    def test_main_splits_the_command_after_the_double_dash(self):
+        from unittest import mock
+        from dp import cli
+        seen = {}
+
+        def fake_record(ctx, a):
+            seen.update(for_=a.for_, then=a.then, serial=a.serial)
+            return cli.ok("x")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cli, "c_record", fake_record), \
+                mock.patch.object(cli.config, "find_app", return_value=None), \
+                mock.patch.object(cli, "State", return_value=mock.MagicMock()), \
+                mock.patch("sys.stdout", new=io.StringIO()):
+            del tmp
+            cli.main(["-s", "emu", "record", "--for", "5", "--", "tap", "3", "--yes"])
+        self.assertEqual(seen, {"for_": 5.0, "then": ["tap", "3", "--yes"], "serial": "emu"})
+
+
 class HookTest(unittest.TestCase):
     def run_hook(self, command):
         p = subprocess.run([sys.executable, str(ROOT / "claude" / "hooks" / "guard.py")],
@@ -915,6 +1114,8 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(self.run_hook("dp -a calc perf mem"))
         self.assertIsNone(self.run_hook("dp env dark on"))
         self.assertEqual(self.run_hook("dp register R5C --policy test"), "ask")
+        self.assertIsNone(self.run_hook("dp record --for 5 -- tap 3"))
+        self.assertEqual(self.run_hook("dp record --for 5 -- tap 9 --yes"), "ask")
 
 
 if __name__ == "__main__":
