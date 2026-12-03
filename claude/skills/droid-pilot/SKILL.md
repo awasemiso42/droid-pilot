@@ -119,6 +119,24 @@ dp trace report [FILE]      # read a pulled trace again (default: the newest one
 - Run `dp trace start` / `dp trace stop` one at a time and wait for each to finish (a stop takes a few seconds). A second one while the first is running returns NG `別の dp trace start / stop が実行中です`; read the first one's result instead.
 - Keep the recording short and focused on the slow action. The first run downloads `trace_processor` (pinned, checksum-verified) into the dp cache; `DP_TRACE_PROCESSOR` points at your own copy.
 
+## Watching motion: `dp record`
+
+A screenshot shows one moment. To check an animation or transition (a sidebar sliding open, cards moving, a list reordering), record the screen. It only reads, so it works on every device kind.
+
+```
+dp record --for 3 -- tap 5            # start recording, run `dp tap 5`, keep recording until 3 s (and ≥1.5 s after the tap), stop
+dp record start [--max 30]            # or: start …
+dp tap 5; dp swipe left               # … do things …
+dp record stop                        # … stop, pull the mp4, cut frames
+dp record frames --from 0.8 --to 1.4 --frames 8   # look closer at part of the newest recording (needs no device)
+```
+
+- `stop` (and `--for`) pull the video to `.dp/runs/*-record-*/video.mp4`, remove it from the device, and print the time of each dp step inside the video (`1.42s  step 12: tap 5`).
+- With ffmpeg on the PC it also cuts `--frames` (default 8) evenly spaced frames into `frames/` and puts them on one picture, `frames/sheet.png`, each labelled with its time and the step it follows. Read the sheet with the Read tool first: one image shows the whole motion. Then narrow with `dp record frames --from --to` around the step that matters (each window gets its own folder). Without ffmpeg only the mp4 is kept, and dp says so.
+- Times are from the start of the video and approximate (the step times come from the device clock, the video from the encoder). Each frame is what was on screen at its time. Animations run at normal speed on real devices; emulators set up by dp have animations off, so record on a real device or turn them on.
+- Needs API 24+. On Android 7–8 the device clock has whole seconds only, so step times and "after step N" labels can be off by up to 1 s there. `--max` (at most 180 s, screenrecord's own limit) stops the recording by itself if `stop` is forgotten. If the screen recorder fails on a large tablet screen, try `--size 1280x800`.
+- After `--`, write one screen action exactly as you would after `dp` (tap, long, type, key, swipe, scroll, draw, zoom, wait, expect, launch, stop, mark, screen, shot; no `-s` / `-a` / `--json` there, put them before `record`). `--for` is at most 150 s. If the action fails, the result is NG with the action's reason, and the recording is still pulled. The hook still asks about `--yes` inside it.
+
 ## Dark theme, font size, rotation
 
 On `emu` / `test` devices `dp env` changes how the device shows the app, and remembers the original values.

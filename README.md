@@ -71,6 +71,7 @@ dp zoom in            2 本指で拡大
 dp log                自アプリのクラッシュとエラー
 dp perf start|frames|idle|mem|apk   起動時間・フレーム・メモリ・APK の大きさ（確認なしで計測できる）
 dp trace start|stop|launch|report   Perfetto のトレースで遅い原因を調べる（start → 操作 → stop。launch は止めて起動して起動の内訳まで出す。PC 側の trace_processor は初回に自動取得、DP_TRACE_PROCESSOR で指定も可）
+dp record start|stop|frames / dp record --for 3 -- tap 5   画面を録画して mp4 とコマ割りの画像（アニメーションを見る。ffmpeg があればコマを切り出す）
 dp env dark on / font 1.3 / rotate land / reset   端末の見た目を変えて、元に戻す
 dp journal            最近の操作（番号付き）
 dp flow save 名前 31-38 / dp flow run 名前    手順の保存と再生
