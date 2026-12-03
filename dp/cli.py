@@ -560,10 +560,11 @@ def c_key(ctx, a):
 
 
 def _region(ctx, screen, target):
+    whole = (0, 0, *screen.app_area)  # no target: the app's own area (a split-screen pane), not the display
     if not target:
-        return None, (0, 0, screen.width, screen.height), ""
+        return None, whole, ""
     node, x, y, sel, _ = _resolve(ctx, screen, target)
-    return node, (node.bounds if node is not None else (0, 0, screen.width, screen.height)), sel
+    return node, (node.bounds if node is not None else whole), sel
 
 
 def c_swipe(ctx, a, scroll=False):
@@ -612,7 +613,7 @@ def c_scroll(ctx, a):
             return res
         safety.check_foreground(ctx.dev, ctx.app, sc)
         finger = {"up": "down", "down": "up", "left": "right", "right": "left"}[direction]
-        x1, y1, x2, y2 = 0, 0, sc.width, sc.height
+        x1, y1, x2, y2 = 0, 0, *sc.app_area
         lists = [e for e in sc.elems if e.kind == "list"]
         if lists:
             x1, y1, x2, y2 = max(lists, key=lambda e: e.node.area).bounds

@@ -1285,6 +1285,86 @@ class RecordCliTest(unittest.TestCase):
         self.assertEqual(seen, {"for_": 5.0, "then": ["tap", "3", "--yes"], "serial": "emu"})
 
 
+class PopupCoordsTest(unittest.TestCase):
+    """A focused popup or dialog makes uiautomator dump that window alone; coordinates must still be the screen's."""
+    NODE = ('<node index="0" text="{text}" resource-id="" class="{cls}" package="com.example.notes" content-desc="" '
+            'checkable="false" checked="false" clickable="{click}" enabled="true" focusable="true" focused="false" '
+            'scrollable="false" long-clickable="false" password="false" selected="false" bounds="{b}"{end}')
+
+    def tree(self, rot):
+        outer = self.NODE.format(text="", cls="android.widget.FrameLayout", click="false",
+                                 b="[200,1500][1600,2100]", end=">")
+        inner = self.NODE.format(text="太字", cls="android.widget.Button", click="true",
+                                 b="[220,1520][420,1620]", end=" />")
+        return (f"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"{rot}\">"
+                f"{outer}{inner}</node></hierarchy>").encode()
+
+    def dev(self, rot=0, wm="Physical size: 1800x2880\n"):
+        import types
+        from dp.device import Device
+        xml = self.tree(rot)
+
+        def sh(cmd, timeout=0, check=False):
+            if cmd == "wm size":
+                if wm is None:
+                    raise Fail("画面の大きさが取れません")
+                return wm
+            return ""
+        d = Device.__new__(Device)
+        d.serial = "x"
+        d.adb = types.SimpleNamespace(exec_out=lambda cmd, timeout=0: xml, sh=sh)
+        d.foreground = lambda: ("com.example.notes", "PopupWindow:1234")
+        return d
+
+    def test_a_popup_alone_in_the_tree_still_gives_the_whole_screen(self):
+        sc = ui.capture(self.dev())
+        self.assertEqual((sc.width, sc.height), (1800, 2880))  # not the popup's right/bottom edge 1600x2100
+        self.assertAlmostEqual(sc.scale, 1024 / 2880)  # the same scale as a screenshot
+        self.assertIn("1800x2880", sc.header())
+
+    def test_a_point_below_the_popup_lands_where_the_screenshot_shows_it(self):
+        import types
+        from dp import cli
+        sc = ui.capture(self.dev())
+        ctx = types.SimpleNamespace(in_flow=False, dstate={})
+        _, x, y, _, _ = cli._resolve(ctx, sc, "@320,950")  # shot space of a 640x1024 screenshot
+        self.assertEqual((x, y), (900, 2671))  # below the popup's bottom (2100): still reachable
+        _, x, y, _, _ = cli._resolve(ctx, sc, "@50%,50%")
+        self.assertEqual((x, y), (900, 1440))
+        button = [e for e in sc.elems if e.label == "太字"][0]
+        self.assertEqual(button.center, (320, 1570))  # elements keep their screen pixels
+
+    def test_a_split_screen_pane_keeps_its_own_area_for_gestures_and_listing(self):
+        import types
+        from dp import cli
+        from dp.device import Device
+        pane = self.NODE.format(text="", cls="android.widget.FrameLayout", click="false",
+                                b="[0,0][1200,1600]", end=">")
+        canvas = self.NODE.format(text="", cls="android.view.View", click="false", b="[100,100][500,600]", end=" />")
+        xml = (f"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">"
+               f"{pane}{canvas}</node></hierarchy>").encode()
+        d = Device.__new__(Device)
+        d.serial = "x"
+        d.adb = types.SimpleNamespace(exec_out=lambda cmd, timeout=0: xml,
+                                      sh=lambda cmd, timeout=0, check=False: "Physical size: 2400x1600\n")
+        d.foreground = lambda: ("com.example.notes", "com.example.notes/.MainActivity")
+        sc = ui.capture(d)
+        self.assertEqual((sc.width, sc.height, sc.app_area), (2400, 1600, (1200, 1600)))
+        self.assertEqual([e.kind for e in sc.elems], ["canvas"])  # 400x500 is large enough within the pane
+        ctx = types.SimpleNamespace(in_flow=False, dstate={})
+        self.assertEqual(cli._region(ctx, sc, None)[1], (0, 0, 1200, 1600))  # swipe / scroll stay in the pane
+        _, x, y, _, _ = cli._resolve(ctx, sc, "@512,320")  # shot space is still the whole display
+        self.assertEqual((x, y), (1200, 750))
+
+    def test_rotation_an_override_and_a_missing_wm_size(self):
+        sc = ui.capture(self.dev(rot=1))
+        self.assertEqual((sc.width, sc.height), (2880, 1800))
+        sc = ui.capture(self.dev(wm="Physical size: 1800x2880\nOverride size: 1200x1920\n"))
+        self.assertEqual((sc.width, sc.height), (1200, 1920))
+        sc = ui.capture(self.dev(wm=None))  # falls back to what the tree covers
+        self.assertEqual((sc.width, sc.height), (1600, 2100))
+
+
 class HookTest(unittest.TestCase):
     def run_hook(self, command):
         p = subprocess.run([sys.executable, str(ROOT / "claude" / "hooks" / "guard.py")],

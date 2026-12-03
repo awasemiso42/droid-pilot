@@ -51,6 +51,8 @@ class Device:
 
     # --- screen state ---------------------------------------------------
     def natural_size(self):
+        """The display size in its natural orientation (wm size; an override wins). Read every time: a fold
+        or `wm size` can change it between the steps of a flow."""
         out = self.adb.sh("wm size", timeout=10)
         m = re.search(r"Override size: (\d+)x(\d+)", out) or re.search(r"Physical size: (\d+)x(\d+)", out)
         if not m:
