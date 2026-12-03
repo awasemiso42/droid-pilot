@@ -259,9 +259,20 @@ def compact(roots, width, height):
 
 
 def screen_size(roots):
+    """The size the tree covers. Only a fallback for the display size: when a popup or a dialog has focus,
+    uiautomator dumps that window alone, and its bounds are not the screen."""
     w = max((r.bounds[2] for r in roots), default=0)
     h = max((r.bounds[3] for r in roots), default=0)
     return w, h
+
+
+def display_size(natural, rotation, roots):
+    """(width, height) of the whole display as screenshots show it: the natural size (wm size) turned by
+    the tree's rotation. Falls back to the tree when the natural size is unknown."""
+    if natural:
+        w, h = natural
+        return (h, w) if rotation % 2 else (w, h)
+    return screen_size(roots)
 
 
 def scale_for(width, height):
@@ -405,7 +416,11 @@ def capture(dev) -> Screen:
     t0 = time.time()
     raw = dump_xml(dev)
     roots, rotation = parse(raw)
-    w, h = screen_size(roots)
+    try:
+        natural = dev.natural_size()
+    except Fail:
+        natural = None
+    w, h = display_size(natural, rotation, roots)
     elems = compact(roots, w, h)
     pkg, act = dev.foreground()
     if not pkg and roots:

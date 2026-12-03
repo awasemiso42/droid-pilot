@@ -35,6 +35,7 @@ dp up
 - `dp screen`: numbered elements in reading order. Elements on one line share a row on screen. Coordinates are in "shot space", the same pixels as the default screenshot.
   - Example lines: `[3] btn "設定" @936,32`, `[5] list 24件 @0,64-1024,560`, `[7] canvas PageView @…`.
   - Lists show their first 8 items. `--all` shows everything, `--find 文字` filters.
+  - When a popup or dialog has focus (an editor's floating toolbar, a dialog), the tree holds only that window's elements, but coordinates stay the whole screen's: `@x,y` can still press the activity around and below it.
 - Screenshots are saved to a file and only the path is printed. Read it with the Read tool only when the tree is not enough, e.g. for canvas content, layout or colours.
   - `dp screen --mark`: a screenshot with the element numbers drawn on it.
   - `dp shot --grid`: a screenshot with coordinate lines every 10%, for picking points on a canvas.
