@@ -1323,6 +1323,7 @@ def c_trace(ctx, a):
 
 RECORD_WAIT = 15  # seconds screenrecord may take to finish the mp4 after SIGINT
 RECORD_SLACK = 30  # --for: the device-side limit covers the command too, plus this
+RECORD_AFTER = 1.5  # --for: seconds kept after the action ends, so what it starts is in the video
 # Commands that may run inside `dp record --for N -- …`: actions on the screen and looking at it.
 RECORD_NESTED = {"tap", "long", "type", "key", "swipe", "scroll", "draw", "zoom", "wait", "expect", "launch",
                  "stop", "mark", "screen", "shot"}
@@ -1430,6 +1431,7 @@ def _rec_stop(ctx, a, label="record stop", extra=()):
     lines = list(extra)
     if ended_early:
         lines.append(f"--max {cur.get('max', '?')} 秒で自動で止まっていました。そのあとの操作は入っていません")
+    lines.append("動画は最後に画面が変わったところで終わります（止めた時刻より短いことがあります）")
     offsets = record.step_offsets(steps, cur["start_t"])
     lines += [f"{at:5.2f}s  {name}" for at, name in offsets]
     try:
@@ -1497,6 +1499,8 @@ def _rec_for(ctx, a):
             except Fail as e:
                 r = e.result()
         left = secs - (time.time() - t0)
+        if r is not None:
+            left = max(left, RECORD_AFTER)  # a slow action (tap reads the screen first) still gets its aftermath
         if left > 0:
             time.sleep(left)
     finally:

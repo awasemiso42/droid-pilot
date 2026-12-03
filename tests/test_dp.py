@@ -917,7 +917,7 @@ class RecordTest(unittest.TestCase):
         offsets = record.step_offsets(steps, 100.0)
         self.assertEqual(offsets, [(0.2, "step 4: record start"), (1.5, "step 5: tap 3")])
         self.assertEqual(record.label_for(0.1, offsets), "0.10s")
-        self.assertEqual(record.label_for(1.75, offsets), "1.75s  step 5 の後")
+        self.assertEqual(record.label_for(1.75, offsets), "1.75s  after step 5")
 
     def test_without_ffmpeg_only_the_mp4_is_kept_and_it_says_so(self):
         from unittest import mock

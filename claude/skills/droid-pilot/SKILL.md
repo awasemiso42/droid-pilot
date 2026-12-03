@@ -124,7 +124,7 @@ dp trace report [FILE]      # read a pulled trace again (default: the newest one
 A screenshot shows one moment. To check an animation or transition (a sidebar sliding open, cards moving, a list reordering), record the screen. It only reads, so it works on every device kind.
 
 ```
-dp record --for 3 -- tap 5            # start recording, run `dp tap 5`, keep recording until 3 s, stop
+dp record --for 3 -- tap 5            # start recording, run `dp tap 5`, keep recording until 3 s (and ≥1.5 s after the tap), stop
 dp record start [--max 30]            # or: start …
 dp tap 5; dp swipe left               # … do things …
 dp record stop                        # … stop, pull the mp4, cut frames

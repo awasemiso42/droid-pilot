@@ -98,9 +98,10 @@ def step_offsets(steps, start_t):
 
 
 def label_for(t: float, offsets) -> str:
-    """'1.25s' plus the last step taken before that time, so a frame says what it follows."""
+    """'1.25s' plus the last step taken before that time, so a frame says what it follows.
+    ASCII only: the sheet is drawn with PIL's default font, which has no Japanese."""
     before = [name for at, name in offsets if at <= t]
-    return f"{t:.2f}s" + (f"  {before[-1].split(':')[0]} の後" if before else "")
+    return f"{t:.2f}s" + (f"  after {before[-1].split(':')[0]}" if before else "")
 
 
 def _ffmpeg(args):
