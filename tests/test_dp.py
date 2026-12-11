@@ -1396,3 +1396,206 @@ class HookTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- dp audit -----------------------------------------------------------------------------------
+
+from dp import audit  # noqa: E402
+
+
+def audit_screen():
+    return screen_from("audit.xml", activity="EditorActivity")
+
+
+def audit_image():
+    """White screen; the title drawn in dark strokes, the first list row's text in pale grey."""
+    img = Image.new("RGB", (1080, 2400), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    for x in range(190, 580, 40):
+        d.rectangle([x, 90, x + 18, 150], fill=(20, 20, 20))
+    for x in range(50, 390, 40):
+        d.rectangle([x, 970, x + 16, 1030], fill=(200, 200, 200))
+    return img
+
+
+class AuditTest(unittest.TestCase):
+    def setUp(self):
+        self.sc = audit_screen()
+        self.found = audit.run(self.sc, audit_image(), 420, package="com.example.notes")
+        self.by_rule = {}
+        for f in self.found:
+            self.by_rule.setdefault(f.rule, []).append(f)
+
+    def test_unlabeled_icon_button(self):
+        f = self.by_rule["no-label"]
+        self.assertEqual([x.node.rid_short for x in f], ["more"])
+        self.assertEqual(f[0].severity, "high")
+
+    def test_small_targets_use_dp_and_skip_rows_cut_by_the_list(self):
+        small = {f.label or f.node.rid_short: f for f in self.by_rule["small-target"]}
+        self.assertEqual(set(small), {"more", "通知"})
+        self.assertEqual(small["通知"].severity, "high")      # 60px at 420dpi = 23dp
+        self.assertEqual(small["more"].severity, "mid")       # 90px = 34dp
+        self.assertEqual(small["more"].detail["w_dp"], 34)
+        # The labelled back button is 126px = 48dp: fine.
+        self.assertNotIn("戻る", small)
+
+    def test_input_overlap_and_duplicates(self):
+        self.assertEqual([f.node.rid_short for f in self.by_rule["input-no-label"]], ["title_input"])
+        ov = self.by_rule["overlap"]
+        self.assertEqual(len(ov), 1)
+        self.assertIn("保存", ov[0].message)
+        self.assertIn("キャンセル", ov[0].message)
+        dup = self.by_rule["dup-label"]
+        self.assertEqual(dup[0].label, "削除")
+        self.assertEqual(dup[0].detail["count"], 2)
+
+    def test_contrast_flags_only_pale_text(self):
+        c = self.by_rule["contrast"]
+        self.assertEqual([f.label for f in c], ["化学"])
+        self.assertEqual(c[0].severity, "high")
+        self.assertLess(c[0].detail["ratio"], 2.0)
+
+    def test_contrast_ratio_matches_wcag(self):
+        self.assertAlmostEqual(audit.contrast_ratio(audit.luminance((0, 0, 0)), audit.luminance((255, 255, 255))), 21.0, 1)
+        self.assertAlmostEqual(audit.contrast_ratio(audit.luminance((118, 118, 118)), audit.luminance((255, 255, 255))), 4.54, 1)
+
+    def test_order_numbers_and_element_numbers(self):
+        self.assertEqual([f.i for f in self.found], list(range(1, len(self.found) + 1)))
+        sev = [audit.SEVERITY_ORDER[f.severity] for f in self.found]
+        self.assertEqual(sev, sorted(sev))
+        more = self.by_rule["no-label"][0]
+        e = ui.elem_for(self.sc, more.node)
+        self.assertEqual(more.elem, e.i)
+        lines = audit.render(self.found, self.sc.scale)
+        self.assertTrue(lines[0].startswith("#1 高 no-label [") )
+
+    def test_no_contrast_without_image(self):
+        found = audit.run(self.sc, None, 420, contrast=False)
+        self.assertNotIn("contrast", {f.rule for f in found})
+
+    def test_mark_draws_boxes(self):
+        img = audit_image()
+        small, s = shot.to_shot(img)
+        before = small.copy()
+        audit.mark(small, self.found, s)
+        from PIL import ImageChops
+        self.assertIsNotNone(ImageChops.difference(before, small).getbbox())
+
+    def test_locate_finds_ids_strings_and_literals(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "app/src/main/res/values").mkdir(parents=True)
+            (root / "app/src/main/res/layout").mkdir(parents=True)
+            (root / "app/src/main/java/x").mkdir(parents=True)
+            (root / "app/build/intermediates").mkdir(parents=True)
+            (root / "app/src/main/res/values/strings.xml").write_text(
+                '<resources>\n  <string name="action_save">保存</string>\n</resources>\n')
+            (root / "app/src/main/res/layout/editor.xml").write_text(
+                '<LinearLayout>\n  <EditText android:id="@+id/title_input" />\n</LinearLayout>\n')
+            (root / "app/src/main/java/x/Editor.kt").write_text(
+                'fun Bar() {\n  Button(onClick = {}) { Text(stringResource(R.string.action_save)) }\n'
+                '  Text("キャンセル")\n}\n')
+            (root / "app/build/intermediates/editor.xml").write_text('<EditText android:id="@+id/title_input" />\n')
+            ids = audit.locate(root, rid="title_input")
+            self.assertEqual(ids, ["app/src/main/res/layout/editor.xml:2:<EditText android:id=\"@+id/title_input\" />"])
+            save = audit.locate(root, label="保存")
+            self.assertTrue(any(h.startswith("app/src/main/java/x/Editor.kt:2:") for h in save), save)
+            cancel = audit.locate(root, label="キャンセル")
+            self.assertTrue(cancel and cancel[0].startswith("app/src/main/java/x/Editor.kt:3:"), cancel)
+            self.assertEqual(audit.locate(root / "nope", rid="x"), [])
+
+    def test_report_merges_runs(self):
+        from dp import cli
+        from dp.state import State
+
+        class App:
+            def __init__(self, d):
+                self.state_dir = Path(d)
+
+        with tempfile.TemporaryDirectory() as d:
+            state = State(App(d))
+            for note in ("エディタ", "エディタ ダーク"):
+                run = state.run_dir("audit")
+                audit.save_json(run / "audit.json", self.sc, self.found, 420, "x.png", note=note)
+                import time as _t
+                _t.sleep(1.1)  # run dirs are named by the second
+
+            class Ctx:
+                pass
+            ctx = Ctx()
+            ctx.state = state
+
+            class A:
+                since = "all"
+            res = cli._audit_report(ctx, A())
+            self.assertTrue(res.ok, res.render())
+            self.assertIn(f"2 回分 → {len(self.found)} 件", res.head)
+            md = next(Path(d).glob("runs/*-audit-report/findings.md")).read_text()
+            self.assertIn("エディタ、エディタ ダーク", md)
+            self.assertIn("| 高 | no-label | EditorActivity | more |", md)
+
+
+class AuditCliTest(unittest.TestCase):
+    """dp audit end to end, against a fake adb and a small app repository."""
+
+    def test_audit_and_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            repo, cfg = d / "notes", d / "config"
+            (repo / "app/src/main/res/values").mkdir(parents=True)
+            (repo / "app/src/main/res/layout").mkdir(parents=True)
+            (repo / "app/src/main/res/values/strings.xml").write_text(
+                '<resources>\n  <string name="enable_notifications">通知</string>\n</resources>\n')
+            (repo / "app/src/main/res/layout/editor.xml").write_text(
+                '<LinearLayout>\n  <ImageButton android:id="@+id/more" />\n'
+                '  <CheckBox android:text="@string/enable_notifications" />\n</LinearLayout>\n')
+            cfg.mkdir()
+            (cfg / "apps.toml").write_text(f'[apps.notes]\npackage = "com.example.notes"\nrepo = "{repo}"\n')
+            png = d / "screen.png"
+            audit_image().save(png)
+            env = {**__import__("os").environ, "DP_ADB": str(ROOT / "tests" / "fake_adb.py"), "DP_CONFIG": str(cfg),
+                   "DP_CACHE": str(d / "cache"), "FAKE_ADB_PNG": str(png), "FAKE_ADB_XML": "audit.xml"}
+            run = lambda *a: subprocess.run([sys.executable, "-m", "dp", *a], cwd=repo, env={**env, "PYTHONPATH": str(ROOT)},
+                                            capture_output=True, text=True, timeout=60)
+            p = run("audit", "--note", "エディタ")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            first = p.stdout.splitlines()[0]
+            self.assertTrue(first.startswith("OK audit EditorActivity  1080x2400"), first)
+            self.assertIn("高 3・中 3・低 1", first)
+            self.assertIn("app/src/main/res/layout/editor.xml:2:", p.stdout)   # the unlabeled button, by its id
+            self.assertIn("app/src/main/res/layout/editor.xml:3:", p.stdout)   # the small check box, by its text
+            shots = list(repo.glob(".dp/runs/*/audit.png"))
+            self.assertEqual(len(shots), 1)
+            data = json.loads(shots[0].with_name("audit.json").read_text())
+            self.assertEqual(data["density"], 420)
+            self.assertEqual(data["note"], "エディタ")
+
+            p = run("audit", "--min", "high", "--no-code", "--json")
+            self.assertEqual(json.loads(p.stdout)["head"].split("  ")[-1], "高 3・中 0・低 0")
+
+            p = run("audit", "report")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("audit report 2 回分 → 7 件", p.stdout)
+
+
+class AuditFalsePositiveTest(unittest.TestCase):
+    """Common layouts that must not be reported."""
+
+    XML = ('<?xml version="1.0"?><hierarchy rotation="0">'
+           '<node class="android.widget.FrameLayout" package="p" text="" content-desc="" resource-id="" bounds="[0,0][1080,2400]">'
+           '<node class="android.view.View" package="p" scrollable="true" text="" content-desc="" resource-id="" bounds="[0,0][1080,2400]">'
+           '<node class="android.view.View" package="p" clickable="true" text="" content-desc="" resource-id="" bounds="[0,2000][1080,2300]">'
+           '<node class="android.widget.TextView" package="p" text="買い物" content-desc="" resource-id="" bounds="[40,2050][600,2250]"/></node>'
+           '</node>'
+           '<node class="android.widget.Button" package="p" clickable="true" text="" content-desc="追加" resource-id="" bounds="[860,2100][1040,2280]"/>'
+           '<node class="android.widget.EditText" package="p" clickable="true" text="" content-desc="" resource-id="" bounds="[40,100][1040,280]">'
+           '<node class="android.widget.TextView" package="p" text="タイトル" content-desc="" resource-id="" bounds="[60,120][400,180]"/></node>'
+           '</node></hierarchy>')
+
+    def test_fab_over_list_and_compose_text_field_label(self):
+        roots, rot = ui.parse(self.XML)
+        elems = ui.compact(roots, 1080, 2400)
+        sc = ui.Screen(roots, elems, 1080, 2400, rot, "p", "A", ui.fingerprint(elems), 0.0)
+        found = audit.run(sc, None, 420, contrast=False)
+        self.assertEqual([(f.rule, f.label) for f in found], [])

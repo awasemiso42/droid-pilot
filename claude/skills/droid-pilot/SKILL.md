@@ -45,6 +45,17 @@ dp up
   - `→ 同じ画面、変化 N か所` with `+` and `-` lines (the same screen changed)
   - `→ 変化なし` (nothing changed: the tap probably missed, or the app ignored it)
 
+## Checking a screen: `dp audit`
+
+`dp audit` reads the current screen (tree + one screenshot) and lists what a user would trip over: controls a screen reader cannot name, touch targets under 48dp, inputs without a label, overlapping targets, duplicate labels, and low text contrast (estimated from pixels). For each finding it names the code that probably makes the element (`path:line`, from the resource-id / testTag or the text's string resource) and saves a screenshot with the findings boxed (`#1`…). It only reads, so it works on every device kind.
+
+```
+dp audit --note "ライブラリ ダーク"   # --min high|mid, --no-contrast, --no-code
+dp audit report --since 2h          # merge the audits of a session into one table (findings.md)
+```
+
+Findings are hints: look at the screenshot before acting on one. For a full review of an app, use the droid-qa skill.
+
 ## Targets
 
 | Form | Meaning |

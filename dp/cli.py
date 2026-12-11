@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import (actions, build as buildmod, config, emu, flow as flowmod, ime, inject, javabuild, logs,
+from . import (actions, audit, build as buildmod, config, emu, flow as flowmod, ime, inject, javabuild, logs,
                perf, record, safety, shot, trace, ui)
 from .device import Device, select
 from .adb import list_devices
@@ -495,6 +495,109 @@ def c_shot(ctx, a):
     if a.mark:
         ctx.capture()
     return ok("shot " + _save_shot(ctx, mark_elems=a.mark, grid=a.grid, region=region))
+
+
+def _audit_since(spec):
+    """'all', or 90s / 30m / 2h back from now. Returns an epoch time."""
+    if not spec or spec == "all":
+        return 0.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smh])", spec)
+    if not m:
+        raise Fail("--since は all か 90s / 30m / 2h")
+    return time.time() - float(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def _audit_report(ctx, a):
+    """Merges the audits of a sweep into one list: the same problem on the same element counts once,
+    with every screen and look (dark, font, rotate) it showed up in."""
+    since = _audit_since(a.since)
+    runs = sorted((ctx.state.dir / "runs").glob("*/audit.json"))
+    merged, used = {}, 0
+    for path in runs:
+        if path.stat().st_mtime < since:
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        used += 1
+        where = data.get("note") or data.get("activity") or "?"
+        for f in data.get("findings", []):
+            key = (f["rule"], data.get("activity"), f.get("rid") or f.get("label"))
+            m = merged.setdefault(key, {**f, "activity": data.get("activity"), "seen": [], "shots": []})
+            if audit.SEVERITY_ORDER[f["severity"]] < audit.SEVERITY_ORDER[m["severity"]]:
+                m["severity"], m["message"] = f["severity"], f["message"]
+            if where not in m["seen"]:
+                m["seen"].append(where)
+            if data.get("shot") and data["shot"] not in m["shots"]:
+                m["shots"].append(data["shot"])
+            for c in f.get("code", []):
+                if c not in m["code"]:
+                    m["code"].append(c)
+    if not used:
+        return ng("まとめる audit がありません", ["画面ごとに dp audit を実行してから dp audit report"])
+    items = sorted(merged.values(), key=lambda m: (audit.SEVERITY_ORDER[m["severity"]], m["activity"] or "", m["rule"]))
+    out_dir = ctx.state.run_dir("audit-report")
+    md = [f"# dp audit のまとめ（{used} 回分）", "",
+          "| # | 重さ | 種類 | 画面 | 要素 | 内容 | 出た場所 | コード |", "|---|---|---|---|---|---|---|---|"]
+    esc = lambda t: str(t).replace("|", "\\|").replace("\n", " ")
+    for i, m in enumerate(items, 1):
+        code = "<br>".join(esc(c) for c in m["code"][:2])
+        md.append(f"| {i} | {audit.SEVERITY_JA[m['severity']]} | {m['rule']} | {esc(m['activity'] or '')} | "
+                  f"{esc(ui._clip(m.get('label') or m.get('rid') or ''))} | {esc(m['message'])} | "
+                  f"{esc('、'.join(m['seen']))} | {code} |")
+    (out_dir / "findings.md").write_text("\n".join(md) + "\n")
+    (out_dir / "findings.json").write_text(json.dumps(items, ensure_ascii=False, indent=1))
+    c = {"high": 0, "mid": 0, "low": 0}
+    for m in items:
+        c[m["severity"]] += 1
+    lines = [f"{audit.SEVERITY_JA[m['severity']]} {m['rule']} {m['activity']}: {m['message']}（{len(m['seen'])} か所）"
+             for m in items[:20]]
+    if len(items) > 20:
+        lines.append(f"(+{len(items) - 20} 件。findings.md に全部)")
+    lines.append(f"表: {rel(out_dir / 'findings.md')}")
+    return ok(f"audit report {used} 回分 → {len(items)} 件（高 {c['high']}・中 {c['mid']}・低 {c['low']}）", lines)
+
+
+def c_audit(ctx, a):
+    """Reads the current screen and lists problems a user would hit. Changes nothing on the device."""
+    if a.what == "report":
+        return _audit_report(ctx, a)
+    dev = ctx.dev
+    try:
+        sc = ctx.capture()
+    except ui.IdleError as e:
+        return ng(e.msg, [f"shot: {_save_shot(ctx)}"])
+    img = None if a.no_contrast else shot.grab(dev)
+    try:
+        density = dev.density()
+    except Fail:
+        density = 160
+    notes = []
+    if img is not None and img.size != (sc.width, sc.height):
+        notes.append(f"スクショ {img.width}x{img.height} と画面 {sc.width}x{sc.height} が合わないため、コントラストは見ていません")
+        img = None
+    package = ctx.app.package if ctx.app else sc.package
+    if sc.package and package and sc.package != package:
+        notes.append(f"前面は {sc.package}（対象アプリの外）です。そのアプリの要素だけを見ています")
+        package = sc.package
+    repo = None if a.no_code or not ctx.app else ctx.app.repo
+    findings = audit.run(sc, img, density, package=package, repo=repo, contrast=img is not None)
+    if a.min:
+        findings = [f for f in findings if audit.SEVERITY_ORDER[f.severity] <= audit.SEVERITY_ORDER[a.min]]
+        for i, f in enumerate(findings, 1):
+            f.i = i
+    run_dir = ctx.state.run_dir("audit")
+    small, s = shot.to_shot(img if img is not None else shot.grab(dev))
+    audit.mark(small, findings, s)
+    shot_path = run_dir / "audit.png"
+    small.save(shot_path)
+    audit.save_json(run_dir / "audit.json", sc, findings, density, rel(shot_path), note=a.note)
+    c = audit.summary(findings)
+    head = f"audit {sc.header(ctx.app.package if ctx.app else None)}  高 {c['high']}・中 {c['mid']}・低 {c['low']}"
+    lines = notes + (audit.render(findings, sc.scale) or ["機械的に見つかる問題はありません（見た目と使い勝手は shot を見て判断）"])
+    lines.append(f"shot: {rel(shot_path)}（#番号入り、density {density}）")
+    return ok(head, lines)
 
 
 def c_tap(ctx, a):
@@ -1740,6 +1843,13 @@ def build_parser():
     s.add_argument("--region", help="x,y,w,h（shot 座標）")
     s.add_argument("--mark", action="store_true")
     s.add_argument("--grid", action="store_true")
+    s = cmd("audit", c_audit, "今の画面の問題（小さいボタン・ラベルなし・コントラスト…）とコードの場所。読むだけ")
+    s.add_argument("what", nargs="?", choices=["report"], help="report: これまでの audit をまとめる")
+    s.add_argument("--note", help="この画面の名前や条件（例: ライブラリ ダーク）。report に出る")
+    s.add_argument("--min", choices=["high", "mid", "low"], help="この重さ以上だけ")
+    s.add_argument("--no-contrast", action="store_true", help="スクショを使うコントラストの確認をしない")
+    s.add_argument("--no-code", action="store_true", help="リポジトリでコードの場所を探さない")
+    s.add_argument("--since", default="all", help="report の範囲: all / 90s / 30m / 2h")
     s = cmd("tap", c_tap, "タップ")
     s.add_argument("target")
     s.add_argument("--yes", action="store_true", help="外に出る操作を人の確認つきで通す")
