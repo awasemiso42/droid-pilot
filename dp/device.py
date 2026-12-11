@@ -59,6 +59,14 @@ class Device:
             raise Fail("画面の大きさが取れません", [out.strip()])
         return int(m.group(1)), int(m.group(2))
 
+    def density(self):
+        """Screen density in dpi (wm density; an override wins). 160 means 1 dp = 1 px."""
+        out = self.adb.sh("wm density", timeout=10)
+        m = re.search(r"Override density: (\d+)", out) or re.search(r"Physical density: (\d+)", out)
+        if not m:
+            raise Fail("画面の密度が取れません", [out.strip()])
+        return int(m.group(1))
+
     def foreground(self):
         """(package, activity or window name) of what has focus now."""
         out = self.adb.sh("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", timeout=10)

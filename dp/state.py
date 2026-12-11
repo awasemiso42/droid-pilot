@@ -42,8 +42,13 @@ class State:
 
     def run_dir(self, name="") -> Path:
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        d = self.dir / "runs" / (stamp + (f"-{name}" if name else ""))
-        d.mkdir(parents=True, exist_ok=True)
+        base = stamp + (f"-{name}" if name else "")
+        d = self.dir / "runs" / base
+        k = 1
+        while d.exists():  # two runs in the same second get their own folders
+            k += 1
+            d = self.dir / "runs" / f"{base}-{k}"
+        d.mkdir(parents=True)
         return d
 
     # --- journal ------------------------------------------------------------

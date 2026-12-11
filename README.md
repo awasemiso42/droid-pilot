@@ -69,6 +69,7 @@ dp type "化学" --into 7   文字を入れる（日本語も）
 dp draw wave --box 250,300,300,150 --stylus   ペンで線（筆圧付き）
 dp zoom in            2 本指で拡大
 dp log                自アプリのクラッシュとエラー
+dp audit [--note 名前]  今の画面の問題（ラベルなし・48dp 未満・重なり・コントラスト）と、それを作るコードの場所。dp audit report でまとめ
 dp perf start|frames|idle|mem|apk   起動時間・フレーム・メモリ・APK の大きさ（確認なしで計測できる）
 dp trace start|stop|launch|report   Perfetto のトレースで遅い原因を調べる（start → 操作 → stop。launch は止めて起動して起動の内訳まで出す。PC 側の trace_processor は初回に自動取得、DP_TRACE_PROCESSOR で指定も可）
 dp record start|stop|frames / dp record --for 3 -- tap 5   画面を録画して mp4 とコマ割りの画像（アニメーションを見る。ffmpeg があればコマを切り出す）
@@ -78,6 +79,12 @@ dp flow save 名前 31-38 / dp flow run 名前    手順の保存と再生
 ```
 
 全部のコマンドは `dp --help`。AI 向けの説明は [claude/skills/droid-pilot/SKILL.md](claude/skills/droid-pilot/SKILL.md)。
+
+アプリ全体を見て改善点を洗い出すときは [claude/skills/droid-qa/SKILL.md](claude/skills/droid-qa/SKILL.md)（画面を一通り回り、dp audit・スクショ・ログ・ダーク/文字サイズ/横向き・性能を見て、優先度つきの改善レポートを日本語で書く）。入れ方は droid-pilot と同じ:
+
+```bash
+ln -s ~/Projects/droid-pilot/claude/skills/droid-qa ~/.claude/skills/droid-qa
+```
 
 ## 設定
 
